@@ -10,7 +10,7 @@ for image in "$fast" "$slow"; do
   [ -f "$image" ] || { echo "vvafs: $image is not a file" >&2; exit 1; }
 done
 case $verb in
-  put|batch) [ $# -ge 1 ] && { file=$(realpath -- "$1"); shift; set -- "$file" "$@"; } ;;
+  put|batch|each) [ $# -ge 1 ] && { file=$(realpath -- "$1"); shift; set -- "$file" "$@"; } ;;
   get) [ $# -eq 2 ] && set -- "$1" "$(realpath -m -- "$2")" ;;
 esac
 exec "$tool" "$verb" "$@" 3>&1 0<>"$fast" 1<>"$slow" 2>&3 3>&-

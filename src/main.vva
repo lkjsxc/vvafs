@@ -14,6 +14,7 @@ const USAGE: &str = "usage: vvafs FAST SLOW COMMAND
   snap NAME | unsnap NAME | snaps
   settle | sweep | check | info
   batch FILE                          one command per line; `commit` ends a group
+  each FILE                           one command per line, each its own commit, going on after failures
 ";
 
 /// Everything a command may use besides the pool.
@@ -60,6 +61,12 @@ fn step(fs: &mut Fs, host_: &mut Host, words: &[String]) -> Result<(), Fault> {
     Ok(())
 }
 
+/// Pass on what the pool noticed.
+fn tell(fs: &mut Fs, host_: &mut Host) {
+    for note in &fs.pool.notes { host_.say(format!("note: {}\n", note).as_str()); }
+    fs.pool.notes = Vec::new();
+}
+
 /// Run steps as one commit: all of them, or none.
 fn group(fs: &mut Fs, host_: &mut Host, steps: &[Vec<String>]) -> Result<(), Fault> {
     let before = fs.pool.epoch();
@@ -73,6 +80,7 @@ fn group(fs: &mut Fs, host_: &mut Host, steps: &[Vec<String>]) -> Result<(), Fau
         None => {
             let epoch = fs.commit(change)?;
             if epoch != before { host_.say(format!("commit {}\n", epoch).as_str()); }
+            tell(fs, host_);
             Ok(())
         }
     }
@@ -93,8 +101,8 @@ fn info(fs: &mut Fs, host_: &mut Host) {
 }
 
 fn special(fs: &mut Fs, host_: &mut Host, verb: &str) -> Result<bool, Fault> {
-    if verb == "settle" { fs.settle()?; }
-    else if verb == "sweep" { fs.sweep()?; }
+    if verb == "settle" { fs.tidy()?; }
+    else if verb == "sweep" { fs.tidy()?; fs.sweep()?; }
     else if verb == "info" { info(fs, host_); }
     else if verb == "check" {
         let report = fs.check()?;
@@ -106,14 +114,26 @@ fn special(fs: &mut Fs, host_: &mut Host, verb: &str) -> Result<bool, Fault> {
     Ok(true)
 }
 
-fn batch(fs: &mut Fs, host_: &mut Host, path: &str) -> Result<(), Fault> {
+/// With `each`, a failed group is reported and the next one still runs.
+fn batch(fs: &mut Fs, host_: &mut Host, path: &str, each: bool) -> Result<(), Fault> {
     let mut input = host("open", path, host_.files.open(below(path)))?;
     let bytes = host("read", path, input.read_to_end())?;
     let script = text(&bytes);
     let mut steps: Vec<Vec<String>> = Vec::new();
+    let mut failures = 0usize;
     for line in script.lines() {
         let words: Vec<String> = line.split(' ').map(|w| w.to_string()).collect();
         let alone = words.len() == 1;
+        if each {
+            let done = if alone { special(fs, host_, words[0].as_str()) } else { Ok(false) };
+            let outcome = match done {
+                Ok(true) => Ok(()),
+                Ok(false) => { let mut one: Vec<Vec<String>> = Vec::new(); one.push(words); group(fs, host_, &one) }
+                Err(fault) => Err(fault),
+            };
+            if let Err(fault) = outcome { failures += 1; host_.say(format!("failed: {}: {}\n", line, fault).as_str()); }
+            continue;
+        }
         if alone && words[0] == "commit" { group(fs, host_, &steps)?; steps = Vec::new(); continue; }
         if alone && (words[0] == "settle" || words[0] == "sweep" || words[0] == "check" || words[0] == "info") {
             group(fs, host_, &steps)?;
@@ -123,6 +143,7 @@ fn batch(fs: &mut Fs, host_: &mut Host, path: &str) -> Result<(), Fault> {
         }
         steps.push(words);
     }
+    if failures > 0 { return Err(Fault::Refused(format!("{} lines failed", failures))); }
     group(fs, host_, &steps)
 }
 
@@ -142,12 +163,12 @@ fn run(fast: File, slow: File, entropy: &mut Entropy, host_: &mut Host, words: &
     if verb == "rescue" {
         let mut fs = Fs::adopt(Pool::rescue(fast, slow)?)?;
         host_.say(format!("restarted from commit {}; anything newer was only on the lost fast device\n", fs.pool.epoch() - 1).as_str());
-        for note in &fs.pool.notes { host_.say(format!("note: {}\n", note).as_str()); }
+        tell(&mut fs, host_);
         return fs.pool.save_map();
     }
     let mut fs = Fs::open(Pool::open(fast, slow)?)?;
-    for note in &fs.pool.notes { host_.say(format!("note: {}\n", note).as_str()); }
-    if verb == "batch" && words.len() == 2 { batch(&mut fs, host_, words[1].as_str())?; }
+    tell(&mut fs, host_);
+    if (verb == "batch" || verb == "each") && words.len() == 2 { batch(&mut fs, host_, words[1].as_str(), verb == "each")?; }
     else if words.len() > 1 || !special(&mut fs, host_, verb)? {
         let mut steps: Vec<Vec<String>> = Vec::new();
         steps.push(words.to_vec());

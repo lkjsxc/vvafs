@@ -1,7 +1,7 @@
 #!/bin/sh
 # Ordinary use: every byte comes back, across processes, settles, sweeps, snapshots and a lost fast image.
 set -eu
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "$0")/.." && pwd)
 dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 F=$dir/fast S=$dir/slow
 truncate -s 8M "$F"; truncate -s 64M "$S"

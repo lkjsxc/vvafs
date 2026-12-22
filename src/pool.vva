@@ -40,8 +40,12 @@ pub struct Pool {
     slow: Disk,
     key: Key,
     record: Record,
-    /// Whether this process has synced `record`. An adopted record may be only in the host's cache.
+    /// The newest record on the slow device. Its tree is what a rescue would return to.
+    below: Record,
+    /// Whether this process has synced each record. After a killed process an adopted record may be
+    /// only in the host's cache, and nothing the one before it needs may be overwritten yet.
     confirmed: bool,
+    below_confirmed: bool,
     /// Set by any failed write or sync on the way to a commit: nothing more is published.
     poisoned: bool,
     head: usize,
@@ -84,10 +88,10 @@ fn write_record(disk: &mut Disk, record: &Record) -> Result<(), i64> {
 }
 
 impl Pool {
-    fn assemble(fast: Disk, slow: Disk, record: Record) -> Pool {
+    fn assemble(fast: Disk, slow: Disk, record: Record, below: Record) -> Pool {
         let (base, ring) = ring_of(record.fast_size);
         Pool {
-            fast, slow, key: Key::new(record.seed), confirmed: false, poisoned: false,
+            fast, slow, key: Key::new(record.seed), below, confirmed: false, below_confirmed: false, poisoned: false,
             head: record.head, slow_end: record.slow_end, free: Vec::new(), ring, base,
             map: HashMap::new(), map_changed: false, notes: Vec::new(), stats: Stats::default(), record,
         }
@@ -108,8 +112,9 @@ impl Pool {
             role: Role::Fast, pool, seed, epoch: 0, settled: 0, fast_size: fast.size, slow_size: slow.size,
             head: PAGE, tail: PAGE, slow_end: AREA, root: none,
         };
-        let mut made = Pool::assemble(fast, slow, record);
+        let mut made = Pool::assemble(fast, slow, record, record);
         made.confirmed = true;
+        made.below_confirmed = true;
         Ok(made)
     }
 
@@ -138,7 +143,7 @@ impl Pool {
         // A crash between the two records of a settle leaves the slow one ahead with the same tree.
         if below.epoch > record.epoch { record.epoch = below.epoch; }
         if below.slow_end > record.slow_end { record.slow_end = below.slow_end; }
-        let mut pool = Pool::assemble(fast, slow, record);
+        let mut pool = Pool::assemble(fast, slow, record, below);
         pool.notes = notes;
         pool.load_map()?;
         Ok(pool)
@@ -166,7 +171,9 @@ impl Pool {
         record.root.fast = 0;
         // Fresh ring: clear old records so none of them can be adopted later.
         io("clear fast records", fast.write(0, &vec![0u8; AREA]))?;
-        let mut pool = Pool::assemble(fast, slow, record);
+        let mut pool = Pool::assemble(fast, slow, record, old);
+        // Nothing on this device is worth keeping, and `adopt` writes its first record.
+        pool.confirmed = true;
         if below.bad > 0 { pool.notes.push(format!("{} damaged record copies on the slow device", below.bad)); }
         Ok(pool)
     }
@@ -174,6 +181,7 @@ impl Pool {
     pub fn epoch(&self) -> usize { self.record.epoch }
     pub fn settled(&self) -> usize { self.record.settled }
     pub fn root(&self) -> Ptr { self.record.root }
+    pub fn settled_root(&self) -> Ptr { self.below.root }
     pub fn unsettled(&self) -> usize { self.head - self.record.tail }
     pub fn ring(&self) -> usize { self.ring }
     pub fn slow_used(&self) -> usize { self.slow_end - AREA - self.free.iter().map(|e| e.1).sum::<usize>() }
@@ -191,7 +199,20 @@ impl Pool {
         if start + round_up(length) > self.record.tail + self.ring { None } else { Some(start) }
     }
 
+    /// Make sure the adopted record is on the medium before overwriting anything.
+    fn confirm(&mut self) -> Result<(), Fault> {
+        if self.confirmed { return Ok(()); }
+        if self.poisoned { return refuse("an earlier write or sync failed; reopen the pool"); }
+        self.poisoned = true;
+        io("write fast record", write_record(&mut self.fast, &self.record))?;
+        io("sync fast record", self.fast.sync())?;
+        self.poisoned = false;
+        self.confirmed = true;
+        Ok(())
+    }
+
     fn append(&mut self, bytes: &[u8]) -> Result<Option<usize>, Fault> {
+        self.confirm()?;
         let start = match self.reserve(bytes.len()) { Some(start) => start, None => return Ok(None) };
         let at = self.physical(start);
         io("write fast", self.fast.write(at, bytes))?;
@@ -214,13 +235,22 @@ impl Pool {
     }
 
     fn write_slow(&mut self, bytes: &[u8]) -> Result<usize, Fault> {
+        self.confirm()?;
         let at = match self.allocate(bytes.len()) { Some(at) => at, None => return Err(Fault::Full) };
         io("write slow", self.slow.write(at, bytes))?;
         Ok(at)
     }
 
+    /// Slow space a new file may not use: what the ring still has to settle, and enough for the
+    /// nodes that deleting things writes.
+    pub fn promised(&self) -> usize {
+        let spare = self.record.slow_size / 64;
+        self.unsettled() + if spare > 524288 { spare } else { 524288 }
+    }
+
     /// Store a file's block where the policy says.
     pub fn put_data(&mut self, bytes: &[u8], file_size: usize) -> Result<Ptr, Fault> {
+        if self.slow_room() < self.promised() + round_up(bytes.len()) { return Err(Fault::Full); }
         let mut ptr = Ptr { name: self.key.name(Kind::Data, bytes), length: bytes.len(), fast: 0, slow: 0 };
         // Nodes can only go to the ring before a settle, so data leaves them an eighth of it.
         let spare = self.fast_room() > self.ring / 8 + round_up(bytes.len());
@@ -325,11 +355,9 @@ impl Pool {
     pub fn flush(&mut self, root: Ptr, settled: bool) -> Result<Flushed, Fault> {
         if self.poisoned { return refuse("an earlier write or sync failed; reopen the pool"); }
         self.poisoned = true;
-        if !self.confirmed { io("write fast record", write_record(&mut self.fast, &self.record))?; }
         if self.slow.dirty { io("sync slow", self.slow.sync())?; }
         io("sync fast", self.fast.sync())?;
         self.poisoned = false;
-        self.confirmed = true;
         let mut record = self.record;
         record.epoch += 1;
         record.head = self.head;
@@ -369,6 +397,8 @@ impl Pool {
             Role::Slow => {
                 io("write slow record", write_record(&mut self.slow, &record))?;
                 io("sync slow record", self.slow.sync())?;
+                self.below = record;
+                self.below_confirmed = true;
                 self.stats.settles += 1;
             }
         }
@@ -383,8 +413,14 @@ impl Pool {
         self.free = Vec::new();
     }
 
-    /// Make everything outside `live` available. Call only when both newest records name one tree.
+    /// Make everything outside `live` available: every slow block either newest record can reach.
     pub fn sweep(&mut self, live: Vec<(usize, usize)>) -> Result<(), Fault> {
+        self.confirm()?;
+        if !self.below_confirmed {
+            io("write slow record", write_record(&mut self.slow, &self.below))?;
+            io("sync slow record", self.slow.sync())?;
+            self.below_confirmed = true;
+        }
         let mut live = live;
         live.sort();
         let mut free: Vec<(usize, usize)> = Vec::new();

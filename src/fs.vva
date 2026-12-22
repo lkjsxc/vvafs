@@ -178,7 +178,14 @@ impl Fs {
         let flushed = self.pool.flush(root, false)?;
         let epoch = self.pool.publish(flushed)?;
         self.changed = false;
-        if place::settle_due(self.pool.unsettled(), self.pool.ring()) { self.settle()?; }
+        // The commit stands whatever happens to the housekeeping after it.
+        if place::settle_due(self.pool.unsettled(), self.pool.ring()) {
+            if let Err(fault) = self.tidy() {
+                self.pool.notes.push(format!("commit {} is safe, but settling after it failed: {}", epoch, fault));
+                self.pool.rewind();
+                self.reload()?;
+            }
+        }
         Ok(epoch)
     }
 
@@ -202,26 +209,39 @@ impl Fs {
         self.reload()
     }
 
-    /// Find slow space no tree uses any more.
+    /// Settle, making room first if the slow device is full.
+    pub fn tidy(&mut self) -> Result<(), Fault> {
+        match self.settle() {
+            Err(Fault::Full) => { self.pool.rewind(); self.reload()?; self.sweep()?; self.settle() }
+            outcome => outcome,
+        }
+    }
+
+    /// Find slow space that neither the current tree nor the settled one uses any more.
     pub fn sweep(&mut self) -> Result<(), Fault> {
-        self.settle()?;
+        if self.changed { return refuse("sweep needs a committed tree".to_string()); }
         let mut live: Vec<(usize, usize)> = Vec::new();
         let mut seen: HashMap<usize, bool> = HashMap::new();
-        let mut roots = Slot::at(self.pool.root());
-        tree::walk(&mut roots, &mut self.pool, &mut |_pool, _kind, ptr| {
-            if seen.contains_key(&ptr.slow) { return Ok(false); }
-            seen.insert(ptr.slow, true);
-            live.push((ptr.slow, ptr.length));
-            Ok(true)
-        })?;
+        let mut roots: Vec<Ptr> = vec![self.pool.root()];
+        if self.pool.settled_root() != self.pool.root() { roots.push(self.pool.settled_root()); }
+        for root in &roots {
+            let mut top = Slot::at(*root);
+            tree::walk(&mut top, &mut self.pool, &mut |_pool, _kind, ptr| {
+                if ptr.slow == 0 { return Ok(true); }
+                if seen.contains_key(&ptr.slow) { return Ok(false); }
+                seen.insert(ptr.slow, true);
+                live.push((ptr.slow, ptr.length));
+                Ok(true)
+            })?;
+        }
         self.pool.sweep(live)
     }
 
     /// Sweep before an operation that might not fit. Only between operations, when nothing
     /// written is still unnamed.
     fn make_room(&mut self, length: usize) -> Result<(), Fault> {
-        let need = length + length / 16 + 1048576;
-        if !self.changed && self.pool.slow_room() < need { self.sweep()?; }
+        let need = self.pool.promised() + length + length / 16;
+        if !self.changed && self.pool.slow_room() < need { self.tidy()?; self.sweep()?; }
         Ok(())
     }
 
