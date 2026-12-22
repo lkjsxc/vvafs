@@ -13,8 +13,10 @@ much each one bends a storage program; the order is my judgment.
 | 4 | Positional reads and writes | `read_at` | Two system calls per block, and a shared position that the program must track. | `read_at`, `write_at`. |
 | 5 | Data-only sync | `sync_data` | Every commit also makes the host sync file times, twice. | `File.sync_data()`. |
 | 6 | Authority by object | none | `#[authority(file_read)]` can say "reads", but not "reads the fast device and never the slow one". The ceilings on `Disk` are right and weaker than the design's real claim. | Name a parameter in the ceiling: `file_write(self.fast)`. |
+| 7 | Allocation that can fail | `try_reserve` | `Vec::try_reserve` is refused, so running out of memory in the middle of a commit cannot become an ordinary error. Copy-on-write limits the harm to a failed commit. | `Vec::try_reserve`. |
+| 8 | Direct I/O with an aligned buffer type | none | Every number here goes through the host's page cache. The program can count device requests but cannot control or time them. | An aligned byte buffer, and an open flag. The flag alone is not enough: direct I/O fails on unaligned memory. |
 
-Not needed yet, needed by a real one: discard, preallocation, direct I/O, block-device size, vectored writes.
+Not needed yet, needed by a real one: discard, preallocation, block-device size, vectored writes.
 
 ## Speed that decides designs
 

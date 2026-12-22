@@ -13,3 +13,4 @@ sync_data	sync_data.vva:1:114: E_UNSUPPORTED method sync_data on File has 0 appl
 vec_eq_slice	vec_eq_slice.vva:1:42: E_TYPE equality operand types differ
 world_threads	E_ENTRY parameter world requires an owned grantable capability; World must be the only parameter
 loop_after_view	passes: ([3], 1)
+try_reserve	try_reserve.vva:1:70: E_UNSUPPORTED method try_reserve on Vec<u8> has 0 applicable implementations

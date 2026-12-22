@@ -1,0 +1,1 @@
+fn main(mut out: Stdout) { let mut v: Vec<u8> = Vec::new(); let ok = v.try_reserve(10usize).is_ok(); out.write(format!("{}\n", ok).as_bytes()); }

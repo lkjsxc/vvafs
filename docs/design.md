@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | ZFS | Checksums in the parent, atomic groups, snapshots. A read cache (L2ARC) may fail harmlessly. | Metadata on a *special* device "live[s] only there", so it must be as redundant as the pool ([docs][zc]): a single SSD cannot hold it safely. Each cached block needs a header in RAM ([docs][zc]). |
 | Btrfs | Checksums, snapshots, flexible devices. | Its [status page][bs] lists no tiering. Preferring SSDs for metadata has been a [patch series][bp] since 2020. A block cache underneath (bcache, dm-cache) cannot tell a node from a film. |
-| bcachefs | Real tiers: write to the SSD, move to the HDD later, promote on read ([docs][bc]). `durability=0` lets the SSD be pulled at any time. | That safety is the write-through setting. With write-back, the documentation I read does not say what survives losing the SSD. |
+| bcachefs | Real tiers: write to the SSD, move to the HDD later, promote on read ([docs][bc]). `durability=0` lets the SSD be pulled at any time. | That safety is the write-through setting. With write-back, the documentation I read does not say what survives losing the SSD. Since 1.40 (December 2026) it is [all Rust][b140] outside vendored shims, with about 430 `unsafe` uses left; Phoronix measured that release [16% slower][ph] overall. |
 | Research | [S3-FIFO][s3]: plain FIFO queues beat LRU, and FIFO is what flash likes. [MOST][most]: mirror a little hot data instead of migrating it. [SquirrelFS][sq]: Rust types check the order of crash-critical writes. | SquirrelFS says its types cover ordering only: not contents, and not every object of a set. It pairs them with a model checker and tests. |
 
 Two problems recur. The SSD either holds something irreplaceable or is only a read cache. And the code that decides
@@ -24,9 +24,12 @@ outside every digest. Three things follow.
 - Policy (`src/place.vva`) consists of functions declared `#[authority()]`: the checker proves that they and everything
   they call perform no host operation. Their answers can waste time and space. They cannot change what a read returns.
 
+Memory safety is not the claim, since bcachefs has most of that now. The second point is also possible in Rust, with a
+private constructor. The third is not: nothing in a Rust signature stops a heuristic from writing to a disk.
+
 So the cache needs no protocol. Cached copies are written without sync, order or journal, and the saved cache map has no
 checksum. A torn, stale or invented entry costs one extra read. In C this is a convention that every future change must
-respect; here a change that breaks it does not compile.
+respect; here a change that lets policy touch a disk, or uses unverified bytes, does not compile.
 
 **What would prove it wrong.** (a) Hashing costs more than the slow disk delivers, about 200 MB/s. (b) A plausible policy
 or cache bug returns wrong data, or loses acknowledged data, and still compiles. (c) Seeded bugs of this class are caught
@@ -78,6 +81,8 @@ accidents and hostile file contents, but not someone who can read the raw device
 [bs]: https://btrfs.readthedocs.io/en/latest/Status.html
 [bp]: https://lore.kernel.org/all/20200405082636.18016-1-kreijack@libero.it/
 [bc]: https://bcachefs-docs.readthedocs.io/en/latest/feat-caching.html
+[b140]: https://linuxiac.com/bcachefs-is-now-an-entirely-rust-based-filesystem/
+[ph]: https://www.phoronix.com/review/bcachefs-140/4
 [s3]: https://blog.junchengyang.com/system/cache/2023/08/01/s3fifo
 [most]: https://arxiv.org/abs/2512.03279
 [sq]: https://arxiv.org/abs/2406.09649
