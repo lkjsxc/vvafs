@@ -7,7 +7,8 @@ crash:  after every write and sync, build the images a power cut could leave: sy
         then accept, settle and sweep more work.
 twice:  kill the process, let a second one work on what the host still shows, then cut the power.
 kill:   really kill the process as it enters every write.
-flip:   change bits in the final images. Every answer must be the right bytes or a refusal.
+flip:   change bits in the final images. Every answer must be the right bytes or a refusal. One bit
+        in a record, or anywhere on the SSD of a settled pool, must not cost even a refusal.
 mix:    swap in older images of one device. A fast image from since the last settle carries nothing
         that shows its age, so it may open, but only as a whole earlier commit.
 
@@ -212,8 +213,8 @@ def crash_chunk(job):
                 held = [h for h in held if h[0] != name]
             else:
                 held.append((name, offset, data))
-                if name == 'fast' and data[:8] == b'VVAFS 1\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
-                if name == 'slow' and data[:8] == b'VVAFS 1\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
+                if name == 'fast' and data[:8] == b'VVAFS 2\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
+                if name == 'slow' and data[:8] == b'VVAFS 2\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
         images = {n: bytearray(b) for n, b in disk.items()}
         for n, o, d in pieces: images[n][o:o + len(d)] = d
         paths = {n: f'{base}/{n}' for n in images}
@@ -299,7 +300,7 @@ def kill_one(job):
 
 
 def flip_chunk(job):
-    images, model, epoch, cases = job
+    images, model, epoch, strict, cases = job
     base = worker_dir()
     tally = {'intact': 0, 'refused whole': 0, 'refused some files': 0}
     bad = []
@@ -323,7 +324,10 @@ def flip_chunk(job):
         code = run(paths['fast'], paths['slow'], ['info'], text=base + '/text')
         said = open(base + '/text').read()
         if code > 1: bad.append(f'{case[:3]}: exit {code}: {said[-200:]}'); continue
-        if code: tally['refused whole'] += 1; continue
+        if code:
+            tally['refused whole'] += 1
+            if strict: bad.append(f'{case[:3]}: refused: {said[-200:]}')
+            continue
         seen = int(said.split('epoch ')[1].split()[0])
         if seen != epoch: bad.append(f'{case[:3]}: opened silently at commit {seen}, not {epoch}'); continue
         code = run(paths['fast'], paths['slow'], ['each', script], text=base + '/text')
@@ -337,6 +341,7 @@ def flip_chunk(job):
                 if not data.startswith(got): bad.append(f'{case[:3]}: WRONG DATA before refusing {path}')
             elif got != data: bad.append(f'{case[:3]}: WRONG DATA in {path}')
         tally['refused some files' if failed else 'intact'] += 1
+        if strict and failed: bad.append(f'{case[:3]}: refused {failed} files: {said[-200:]}')
     shutil.rmtree(base)
     return len(cases), bad, tally
 
@@ -369,7 +374,7 @@ def main():
         start, events, models, files, script = record(base)
         START_EPOCH = min(models) - 1
         final = {n: open(f'{base}/{n}', 'rb').read() for n in ('fast', 'slow')}
-        top = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n != 'text' and d[:8] == b'VVAFS 1\n')
+        top = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n != 'text' and d[:8] == b'VVAFS 2\n')
         writes = sum(t == 'W' for t, *_ in events)
         print(f'trace: {len(events)} events, {writes} writes, {sum(t == "S" for t, *_ in events)} syncs, {len(models)} commits, last {top}', flush=True)
         with concurrent.futures.ProcessPoolExecutor(o.jobs) as pool:
@@ -392,10 +397,18 @@ def main():
                         if any(b[s:s + SECTOR]): single.append([(n, s + rng.randrange(SECTOR), rng.randrange(8))])
                 records = [[('fast', s + i, i % 8)] for s in ((top % 16) * 4096, (top % 16 + 16) * 4096) for i in range(SECTOR)]
                 many = [[(n, rng.randrange(len(final[n])), rng.randrange(8)) for n in rng.choices(['fast', 'slow'], k=rng.randrange(2, 200))] for _ in range(400)]
-                for label, cases in (('flip one bit per used sector', single), ('flip every byte of both newest records', records), ('flip 2-200 bits at once', many)):
+                calm = {}
+                for n, b in final.items(): open(f'{base}/calm-{n}', 'wb').write(b)
+                assert run(base + '/calm-fast', base + '/calm-slow', ['settle'], text=base + '/text') == 0
+                for n in final: calm[n] = open(f'{base}/calm-{n}', 'rb').read()
+                run(base + '/calm-fast', base + '/calm-slow', ['info'], text=base + '/text')
+                rest = int(open(base + '/text').read().split('epoch ')[1].split()[0])
+                cache = [[('fast', s + rng.randrange(SECTOR), rng.randrange(8))] for s in range(0, len(calm['fast']), SECTOR) if any(calm['fast'][s:s + SECTOR])]
+                for label, cases, images, epoch, strict in (('flip one bit per used sector', single, final, top, False), ('flip every byte of both newest records', records, final, top, True), ('flip 2-200 bits at once', many, final, top, False),
+                                                            ('flip one bit of a settled SSD', cache, calm, rest, True)):
                     cases = cases[::o.stride]
                     size = max(1, len(cases) // (o.jobs * 4))
-                    jobs = [(final, model, top, cases[i:i + size]) for i in range(0, len(cases), size)]
+                    jobs = [(images, model, epoch, strict, cases[i:i + size]) for i in range(0, len(cases), size)]
                     ok &= spread(pool, flip_chunk, jobs, len(cases), label)
         if 'mix' in parts:
             ok &= mix(base, start, events, final, models, top)
@@ -418,7 +431,7 @@ def mix(base, start, events, final, models, top):
         held = [h for h in held if h[0] != name]
         if bytes(disk[name]) != kept[name][-1]: kept[name].append(bytes(disk[name]))
     done, refused, older, bad = 0, 0, 0, []
-    settled = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n == 'slow' and d[:8] == b'VVAFS 1\n')
+    settled = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n == 'slow' and d[:8] == b'VVAFS 2\n')
     for old, other in (('fast', 'slow'), ('slow', 'fast')):
         for image in kept[old][:-1]:
             paths = {old: base + '/m1', other: base + '/m2'}

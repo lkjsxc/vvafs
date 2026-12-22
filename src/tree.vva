@@ -1,13 +1,11 @@
 //! A copy-on-write B-tree. A node's name covers its keys, values and children's names; where the
-//! children are stored is a sealed trailer outside the name, so moving blocks never renames a tree.
-use crate::blake2b::digest;
+//! children are stored is a trailer outside the name, so moving blocks never renames a tree. The
+//! parent keeps the trailer's seal, so an older copy of the same node cannot pass for this one.
 use crate::fault::Fault;
 use crate::name::{Block, Kind, Name};
-use crate::pool::Pool;
+use crate::pool::{NODE, Pool};
 use crate::record::{Ptr, name_at, put_word, word};
 
-/// Nodes split before their stored form passes this size.
-const LIMIT: usize = 16384;
 const HEADER: usize = 8;
 
 /// A subtree: on a device (`ptr`), loaded unchanged (both), or changed since the last flush (`node`).
@@ -45,12 +43,12 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 
 #[authority()]
 fn stored_size(entry: &Entry) -> usize {
-    6 + entry.key.len() + entry.value.len() + if entry.slot.ptr.is_some() || entry.slot.node.is_some() { 52 } else { 0 }
+    6 + entry.key.len() + entry.value.len() + if entry.slot.ptr.is_some() || entry.slot.node.is_some() { 60 } else { 0 }
 }
 
 impl Node {
     fn size(&self) -> usize {
-        let mut total = HEADER + 8;
+        let mut total = HEADER;
         for i in 0..self.entries.len() { total += stored_size(&self.entries[i]); }
         total
     }
@@ -72,6 +70,7 @@ impl Node {
                 push_number(&mut out, ptr.length, 4);
                 push_number(&mut places, ptr.fast, 8);
                 push_number(&mut places, ptr.slow, 8);
+                push_number(&mut places, ptr.seal, 8);
             }
         }
         let named = out.len();
@@ -81,21 +80,17 @@ impl Node {
         out[3] = self.level as u8;
         out[4] = self.entries.len() as u8;
         out[5] = (self.entries.len() >> 8) as u8;
-        let seal = digest(&places);
         push_bytes(&mut out, &places);
-        push_bytes(&mut out, &seal[..8]);
         (out, named)
     }
 
-    /// Only verified contents are decoded, and the trailer must match its own seal.
+    /// Only verified contents are decoded: the name covered the entries, the seal the trailer.
     #[authority()]
     fn decode(block: &Block) -> Result<Node, Fault> {
         let bytes = block.bytes();
         let named = bytes[0] as usize | ((bytes[1] as usize) << 8) | ((bytes[2] as usize) << 16);
         let count = bytes[4] as usize | ((bytes[5] as usize) << 8);
         let level = bytes[3] as usize;
-        if bytes.len() < named + 8 { return damaged("a node is cut short"); }
-        if digest(&bytes[named..bytes.len() - 8])[..8] != bytes[bytes.len() - 8..] { return damaged("a node's location trailer"); }
         let mut entries: Vec<Entry> = Vec::new();
         let mut at = HEADER;
         let mut place = named;
@@ -112,9 +107,9 @@ impl Node {
             if pointed {
                 let name = name_at(bytes, at);
                 let length = bytes[at + 32] as usize | ((bytes[at + 33] as usize) << 8) | ((bytes[at + 34] as usize) << 16);
-                slot.ptr = Some(Ptr { name, length, fast: word(bytes, place), slow: word(bytes, place + 8) });
+                slot.ptr = Some(Ptr { name, length, fast: word(bytes, place), slow: word(bytes, place + 8), seal: word(bytes, place + 16) });
                 at += 36;
-                place += 16;
+                place += 24;
             }
             entries.push(Entry { key, value, slot });
         }
@@ -218,7 +213,7 @@ fn insert_below(slot: &mut Slot, pool: &mut Pool, item: Item) -> Result<Option<N
         let entry = Entry { key: item.key, value: item.value, slot: Slot { ptr: item.ptr, node: None } };
         if at > 0 && node.entries[at - 1].key == entry.key { node.entries[at - 1] = entry; } else { node.entries.insert(at, entry); }
     }
-    let right = if node.size() > LIMIT { Some(node.split()) } else { None };
+    let right = if node.size() > NODE { Some(node.split()) } else { None };
     slot.ptr = None;
     Ok(right)
 }

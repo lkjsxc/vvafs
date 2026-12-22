@@ -5,12 +5,14 @@
 use std::collections::HashMap;
 use crate::disk::Disk;
 use crate::fault::Fault;
-use crate::name::{Block, Key, Kind, LARGEST};
+use crate::name::{Block, Key, Kind, LARGEST, seal};
 use crate::place::{Admit, Place};
 use crate::place;
 use crate::record::{AREA, Ptr, Record, Role, SLOT, SLOTS, newest, put_word, word};
 
 const PAGE: usize = 4096;
+/// The largest stored node. Nodes split before they pass it.
+pub const NODE: usize = 16384;
 const MAP_MAGIC: usize = 0x3150414d53465656usize;
 
 /// A tree whose blocks are all on the medium, waiting for its record. It can only come from
@@ -52,9 +54,17 @@ pub struct Pool {
     /// The oldest ring position that a commit, or the next one, needs and the slow device lacks.
     /// Cached copies never set it, so with nothing unsettled the ring turns freely.
     pinned: Option<usize>,
+    /// Whether file data, not only nodes, may be waiting between `pinned` and `head`.
+    data_waits: bool,
+    /// The record was completed from the slow one, which must be durable before the ring turns.
+    from_below: bool,
     slow_end: usize,
     /// Free slow extents (offset, length) below `slow_end`, known only after a sweep.
     free: Vec<(usize, usize)>,
+    /// `slow_end` and `free` as of the last commit or sweep, for `rewind`.
+    kept: (usize, Vec<(usize, usize)>),
+    /// The commit after which `free` was last computed; 0 for never.
+    swept: usize,
     ring: usize,
     base: usize,
     /// Short name to ring position, or to `served + 1` at the last slow read. Positions are whole
@@ -109,7 +119,7 @@ impl Pool {
         let (base, ring) = ring_of(record.fast_size);
         Pool {
             fast, slow, key: Key::new(record.seed), below, confirmed: false, below_confirmed: false, poisoned: false,
-            head: record.head, pinned: pin(&record), slow_end: record.slow_end, free: Vec::new(), ring, base,
+            head: record.head, pinned: pin(&record), data_waits: true, from_below: false, slow_end: record.slow_end, free: Vec::new(), kept: (record.slow_end, Vec::new()), swept: 0, ring, base,
             map: HashMap::new(), served: 0, map_changed: false, buffers: Vec::new(), notes: Vec::new(), stats: Stats::default(), record,
         }
     }
@@ -119,12 +129,14 @@ impl Pool {
         let mut fast = fast;
         let mut slow = slow;
         if fast.size < 2097152 || slow.size < 2097152 { return refuse("each image must be at least 2 MiB"); }
+        io("lock fast", fast.lock())?;
+        io("lock slow", slow.lock())?;
         let fast_area = read_all("read fast records", &mut fast, 0, AREA)?;
         let slow_area = read_all("read slow records", &mut slow, 0, AREA)?;
         if fast_area.iter().any(|b| *b != 0u8) || slow_area.iter().any(|b| *b != 0u8) {
             return refuse("an image is not blank");
         }
-        let none = Ptr { name: Key::new(seed).name(Kind::Data, b""), length: 0, fast: 0, slow: 0 };
+        let none = Ptr { name: Key::new(seed).name(Kind::Data, b""), length: 0, fast: 0, slow: 0, seal: 0 };
         let record = Record {
             role: Role::Fast, pool, seed, epoch: 0, settled: 0, fast_size: fast.size, slow_size: slow.size,
             head: PAGE, tail: PAGE, slow_end: AREA, root: none,
@@ -157,12 +169,20 @@ impl Pool {
         if quick.torn_next {
             notes.push(format!("both copies of the record after commit {} are damaged; an interrupted commit leaves this", record.epoch));
         }
-        // A crash between the two records of a settle leaves the slow one ahead with the same tree.
-        if below.epoch > record.epoch { record.epoch = below.epoch; }
+        // The slow record ahead with the same tree: a crash between the two records of a settle, or a
+        // fast record lost since. The slow tree is complete, so finish the settle; the ring may be gone.
+        let from_below = below.epoch > record.epoch;
+        if from_below {
+            record.epoch = below.epoch;
+            record.settled = below.epoch;
+            record.tail = record.head;
+            record.root = below.root;
+        }
         if below.slow_end > record.slow_end { record.slow_end = below.slow_end; }
         let mut pool = Pool::assemble(fast, slow, record, below);
         pool.notes = notes;
-        pool.load_map()?;
+        pool.from_below = from_below;
+        if let Err(fault) = pool.load_map() { pool.note(format!("starting with an empty cache: {}", fault)); }
         Ok(pool)
     }
 
@@ -195,6 +215,8 @@ impl Pool {
         Ok(pool)
     }
 
+    fn note(&mut self, text: String) { if self.notes.len() < 8 { self.notes.push(text); } }
+
     pub fn epoch(&self) -> usize { self.record.epoch }
     pub fn settled(&self) -> usize { self.record.settled }
     pub fn root(&self) -> Ptr { self.record.root }
@@ -225,13 +247,25 @@ impl Pool {
 
     /// Make sure the adopted record is on the medium before overwriting anything.
     fn confirm(&mut self) -> Result<(), Fault> {
-        if self.confirmed { return Ok(()); }
+        // After a failed sync the medium may hold a record this process does not know of.
         if self.poisoned { return refuse("an earlier write or sync failed; reopen the pool"); }
+        if self.confirmed { return Ok(()); }
+        if self.from_below { self.confirm_below()?; }
         self.poisoned = true;
         io("write fast record", write_record(&mut self.fast, &self.record))?;
         io("sync fast record", self.fast.sync())?;
         self.poisoned = false;
         self.confirmed = true;
+        Ok(())
+    }
+
+    fn confirm_below(&mut self) -> Result<(), Fault> {
+        if self.below_confirmed { return Ok(()); }
+        self.poisoned = true;
+        io("write slow record", write_record(&mut self.slow, &self.below))?;
+        io("sync slow record", self.slow.sync())?;
+        self.poisoned = false;
+        self.below_confirmed = true;
         Ok(())
     }
 
@@ -272,31 +306,46 @@ impl Pool {
         Ok(at)
     }
 
-    /// Slow space a new file may not use: what the ring still has to settle, and enough for the
-    /// nodes that deleting things writes.
-    pub fn promised(&self) -> usize {
-        let spare = self.record.slow_size / 64;
-        self.unsettled() + if spare > 524288 { spare } else { 524288 }
+    /// Slow bytes that blocks of at most `largest` can surely use. An extent that turns such a
+    /// block away has less than `largest` left, so only that much of it can be lost.
+    fn room_for(&self, largest: usize) -> usize {
+        let lost = largest - PAGE;
+        let end = (self.record.slow_size - self.slow_end) / PAGE * PAGE;
+        end.saturating_sub(lost) + self.free.iter().map(|e| e.1.saturating_sub(lost)).sum::<usize>()
     }
+
+    /// Slow space only deleting may use. Half of it is for removing snapshots alone, because
+    /// deleting a file that a snapshot holds needs new nodes and frees nothing.
+    pub fn spare(&self) -> usize { if self.record.slow_size / 64 > 524288 { self.record.slow_size / 64 } else { 524288 } }
+
+    /// Whether everything unsettled can surely be settled with `spare` bytes to go. Each block in
+    /// the ring is copied at most once and takes the same pages there.
+    pub fn fits(&self, spare: usize) -> bool {
+        self.room_for(NODE) >= self.unsettled() + spare && (!self.data_waits || self.room_for(LARGEST) >= self.unsettled())
+    }
+    pub fn fits_file(&self, size: usize) -> bool { self.fits(self.spare() + size + size / 16) && self.room_for(LARGEST) >= size }
+    pub fn just_swept(&self) -> bool { self.swept == self.record.epoch && self.pinned.is_none() }
 
     /// Store a file's block where the policy says.
     pub fn put_data(&mut self, bytes: &[u8], file_size: usize) -> Result<Ptr, Fault> {
-        if self.slow_room() < self.promised() + round_up(bytes.len()) { return Err(Fault::Full); }
-        let mut ptr = Ptr { name: self.key.name(Kind::Data, bytes), length: bytes.len(), fast: 0, slow: 0 };
+        let length = round_up(bytes.len());
+        let mut ptr = Ptr { name: self.key.name(Kind::Data, bytes), length: bytes.len(), fast: 0, slow: 0, seal: 0 };
         // Nodes can only go to the ring before a settle, so data leaves them an eighth of it.
-        let spare = self.fast_room() > self.ring / 8 + round_up(bytes.len());
-        if spare && place::choose(Kind::Data, file_size) == Place::Fast {
-            if let Some(at) = self.append_pinned(bytes)? { ptr.fast = at; return Ok(ptr); }
+        let ring_has_room = self.fast_room() > self.ring / 8 + length && self.room_for(LARGEST) >= self.unsettled() + length + self.spare();
+        if ring_has_room && place::choose(Kind::Data, file_size) == Place::Fast {
+            if let Some(at) = self.append_pinned(bytes)? { ptr.fast = at; self.data_waits = true; return Ok(ptr); }
         }
         ptr.slow = self.write_slow(bytes)?;
+        if !self.fits(self.spare()) { return Err(Fault::Full); }
         Ok(ptr)
     }
 
     /// Store a node whose children may still be only on the fast device.
     pub fn put_node(&mut self, bytes: &[u8], named: usize) -> Result<Ptr, Fault> {
+        assert!(bytes.len() <= NODE);
         let name = self.key.name(Kind::Node, &bytes[..named]);
         match self.append_pinned(bytes)? {
-            Some(at) => Ok(Ptr { name, length: bytes.len(), fast: at, slow: 0 }),
+            Some(at) => Ok(Ptr { name, length: bytes.len(), fast: at, slow: 0, seal: seal(&bytes[named..]) }),
             None => refuse("the fast device is full of unsettled blocks"),
         }
     }
@@ -306,7 +355,7 @@ impl Pool {
         let name = self.key.name(Kind::Node, &bytes[..named]);
         let slow = self.write_slow(bytes)?;
         let fast = match self.append(bytes)? { Some(at) => at, None => 0usize };
-        Ok(Ptr { name, length: bytes.len(), fast, slow })
+        Ok(Ptr { name, length: bytes.len(), fast, slow, seal: seal(&bytes[named..]) })
     }
 
     pub fn settle_data(&mut self, ptr: &Ptr) -> Result<Ptr, Fault> {
@@ -340,20 +389,26 @@ impl Pool {
     /// The one way to read contents: every candidate place is only a guess until the name matches.
     pub fn fetch(&mut self, kind: Kind, ptr: &Ptr) -> Result<Block, Fault> {
         if ptr.length > LARGEST { return Err(Fault::Damaged("a pointer claims an impossible length".to_string())); }
-        let short = ptr.name.short();
+        let short = ptr.name.short() ^ ptr.seal as u64;
         let entry = match self.map.get(&short) { Some(at) => *at, None => 0usize };
         let mapped = if entry % PAGE == 0 { entry } else { 0 };
+        let mut unread: Option<Fault> = None;
         for position in [mapped, ptr.fast] {
-            match self.try_fast(position, kind, ptr)? {
-                Some(block) => {
+            match self.try_fast(position, kind, ptr) {
+                Ok(Some(block)) => {
                     self.stats.fast_hits += 1;
                     if ptr.slow != 0 && place::renew(self.head - position, self.ring) {
-                        if self.keep(short, block.bytes())? { self.stats.renewed += 1; }
+                        if self.keep(short, block.bytes()) { self.stats.renewed += 1; }
                     }
                     return Ok(block);
                 }
-                None => {}
+                Ok(None) => {}
+                Err(fault) => { unread = Some(fault); }
             }
+        }
+        if let Some(fault) = unread {
+            if ptr.slow == 0 { return Err(fault); }
+            self.note(format!("used the slow copy: {}", fault));
         }
         if ptr.slow == 0 {
             return Err(Fault::Damaged(format!("block at ring position {} has no other copy", ptr.fast)));
@@ -370,17 +425,24 @@ impl Pool {
         match place::admit(kind, since, self.ring) {
             Admit::Ignore => {}
             Admit::Remember => { self.map.insert(short, self.served + 1); self.map_changed = true; }
-            Admit::Keep => if self.keep(short, block.bytes())? { self.stats.admitted += 1; },
+            Admit::Keep => if self.keep(short, block.bytes()) { self.stats.admitted += 1; },
         }
         Ok(block)
     }
 
     /// Add a clean copy to the ring. No sync, no record, no order: a lost or torn copy only
     /// fails to match later.
-    fn keep(&mut self, short: u64, bytes: &[u8]) -> Result<bool, Fault> {
-        match self.append(bytes)? {
-            Some(at) => { self.map.insert(short, at); self.map_changed = true; Ok(true) }
-            None => Ok(false),
+    fn keep(&mut self, short: u64, bytes: &[u8]) -> bool {
+        // Behind something unsettled, copies stop where a settle would be due: commits need the rest.
+        if let Some(from) = self.pinned {
+            let end = match self.reserve(bytes.len()) { Some(start) => start + round_up(bytes.len()), None => return false };
+            if end - from > self.ring / 2 { return false; }
+        }
+        if self.poisoned { return false; }
+        match self.append(bytes) {
+            Ok(Some(at)) => { self.map.insert(short, at); self.map_changed = true; true }
+            Ok(None) => false,
+            Err(fault) => { self.note(format!("could not cache a block: {}", fault)); false }
         }
     }
 
@@ -437,6 +499,7 @@ impl Pool {
                 io("sync fast record", self.fast.sync())?;
                 self.record = record;
                 self.pinned = pin(&record);
+                if self.pinned.is_none() { self.data_waits = false; }
                 self.stats.commits += 1;
             }
             Role::Slow => {
@@ -447,6 +510,7 @@ impl Pool {
                 self.stats.settles += 1;
             }
         }
+        self.kept = (self.slow_end, self.free.clone());
         self.poisoned = false;
         Ok(record.epoch)
     }
@@ -455,18 +519,15 @@ impl Pool {
     pub fn rewind(&mut self) {
         self.head = self.record.head;
         self.pinned = pin(&self.record);
-        self.slow_end = self.record.slow_end;
-        self.free = Vec::new();
+        self.data_waits = self.pinned.is_some();
+        self.slow_end = self.kept.0;
+        self.free = self.kept.1.clone();
     }
 
     /// Make everything outside `live` available: every slow block either newest record can reach.
     pub fn sweep(&mut self, live: Vec<(usize, usize)>) -> Result<(), Fault> {
         self.confirm()?;
-        if !self.below_confirmed {
-            io("write slow record", write_record(&mut self.slow, &self.below))?;
-            io("sync slow record", self.slow.sync())?;
-            self.below_confirmed = true;
-        }
+        self.confirm_below()?;
         let mut live = live;
         live.sort();
         let mut free: Vec<(usize, usize)> = Vec::new();
@@ -476,13 +537,15 @@ impl Pool {
             if *start > at { free.push((at, *start - at)); }
             at = *start + round_up(*length);
         }
-        if at < self.slow_end { free.push((at, self.slow_end - at)); }
+        self.slow_end = at;
         self.free = free;
+        self.kept = (at, self.free.clone());
+        self.swept = self.record.epoch;
         self.stats.sweeps += 1;
         Ok(())
     }
 
-    /// The saved map has no checksum and is never synced. A wrong entry costs one read.
+    /// The saved map has no checksum and is never synced. A wrong entry fails the name or the seal.
     fn load_map(&mut self) -> Result<(), Fault> {
         let head = read_all("read map", &mut self.fast, AREA, 64)?;
         let count = word(&head, 8);
@@ -490,7 +553,7 @@ impl Pool {
         let saved = word(&head, 16);
         let served = word(&head, 24);
         if served % PAGE == 0 && served < 1usize << 50 { self.served = served; }
-        let limit = match self.pinned { Some(from) => from + self.ring, None => 1usize << 50 };
+        let limit = match self.pinned { Some(from) => from + self.ring / 2, None => 1usize << 50 };
         if saved % PAGE == 0 && saved > self.head && saved <= limit { self.head = saved; }
         let body = read_all("read map", &mut self.fast, AREA + 64, count * 16)?;
         for i in 0..count { self.map.insert(word(&body, i * 16) as u64, word(&body, i * 16 + 8)); }
@@ -498,7 +561,7 @@ impl Pool {
     }
 
     pub fn save_map(&mut self) -> Result<(), Fault> {
-        if !self.map_changed { return Ok(()); }
+        if !self.map_changed || self.poisoned { return Ok(()); }
         let room = (map_room(self.record.fast_size) - 64) / 16;
         let mut body: Vec<u8> = vec![0u8; 64];
         let mut count = 0usize;
@@ -527,5 +590,5 @@ fn verify(buffer: Vec<u8>, kind: Kind, ptr: &Ptr, key: &mut Key) -> Result<Block
             buffer[0] as usize | ((buffer[1] as usize) << 8) | ((buffer[2] as usize) << 16)
         },
     };
-    Block::admit(buffer, ptr.length, named, kind, &ptr.name, key)
+    Block::admit(buffer, ptr.length, named, kind, &ptr.name, ptr.seal, key)
 }

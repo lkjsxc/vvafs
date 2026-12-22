@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Bugs an independent review found in the first version, each as the shortest sequence that showed it.
+
+stale    a cached copy of a node with older locations must not steer a settle or a sweep
+trailer  a damaged location trailer in the SSD copy of a node costs a read of the HDD copy, no more
+full     whatever fills the slow device, deleting makes room again
+reads    reading files never blocks a later change
+eio      one failed read, write or sync loses no acknowledged file, and nothing is written after a failed sync
+record   the settled commit is still found when the SSD's record of it is lost
+"""
+import os, random, shutil, struct, subprocess, sys, tempfile
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOL = os.environ.get('VVAFS', HERE + '/build/vvafs')
+AREA, PAGE = 131072, 4096
+def word(b, at): return struct.unpack_from('<Q', b, at)[0]
+class Pool:
+    def __init__(self, base, slow=32 << 20):
+        self.base = base; self.fast, self.slow = base + '/fast', base + '/slow'
+        self.blank(self.fast, 2 << 20); self.blank(self.slow, slow)
+        room = (512 * 32 + 64 + 4095) // 4096 * 4096
+        self.front = AREA + room; self.ring = ((2 << 20) - self.front) // PAGE * PAGE
+        self.ok('format')
+    def blank(self, path, size):
+        with open(path, 'wb') as f: f.truncate(size)
+    def run(self, *args, inject=()):
+        with open(self.fast, 'r+b') as f, open(self.slow, 'r+b') as s:
+            r = subprocess.run([*inject, TOOL, *args], stdin=f, stdout=s, stderr=subprocess.PIPE)
+        return r.returncode, r.stderr.decode(errors='replace').strip()
+    def ok(self, *args, **k):
+        code, said = self.run(*args, **k)
+        assert code == 0, f'{args}: {said[-300:]}'
+        return said
+    def lines(self, lines, verb='batch', **k):
+        open(self.base + '/script', 'w').write('\n'.join(lines) + '\n')
+        return self.run(verb, self.base + '/script', **k)
+    def all(self, lines):
+        code, said = self.lines(lines); assert code == 0, said[-300:]
+    def file(self, name, size):
+        path = f'{self.base}/{name}'; open(path, 'wb').write(random.Random(name).randbytes(size)); return path
+    def same(self, path, source):
+        self.ok('get', path, self.base + '/out')
+        assert open(self.base + '/out', 'rb').read() == open(source, 'rb').read(), f'WRONG DATA in {path}'
+    def record(self, which):
+        with open(getattr(self, which), 'rb') as f: b = f.read(AREA)
+        return max((b[i * PAGE:i * PAGE + 512] for i in range(32) if b[i * PAGE:i * PAGE + 6] == b'VVAFS '), key=lambda r: word(r, 64))
+    def flip(self, which, at):
+        with open(getattr(self, which), 'r+b') as f: f.seek(at); b = f.read(1); f.seek(at); f.write(bytes([b[0] ^ 1]))
+    def lose_fast(self): self.blank(self.fast, 2 << 20); self.ok('rescue')
+
+def stale(base):
+    p = Pool(base); small = [p.file(f's{i}', 2000) for i in range(17)]; out = base + '/o'
+    big, passing = p.file('big', 1650000), p.file('passing', 1048576 + 12000)
+    p.all([f'put {small[i]} f{i:02d}' for i in range(14)] + ['mkdir d', f'put {small[16]} d/x', f'put {big} big']); p.ok('settle')
+    p.all([f'get big {out}', f'get big {out}']); p.ok('get', 'f00', out)
+    p.all(['mv d/x d/y', 'commit', 'settle', 'sweep'] + [f'put {passing} tmp', 'commit', 'rm tmp', 'commit'] * 4 + ['mv d/y d/x', 'commit'])
+    p.ok('settle'); p.ok('sweep'); p.ok('check'); p.same('d/x', small[16])
+    p.lose_fast(); p.ok('check'); p.same('d/x', small[16]); p.same('f12', small[12])
+def trailer(base):
+    p = Pool(base); x = p.file('x', 3000); p.ok('put', x, 'x'); p.ok('settle')
+    r = p.record('fast'); length, fast = word(r, 120), word(r, 128); at = p.front + fast % p.ring
+    kept = open(p.fast, 'rb').read()
+    for byte in range(length):
+        open(p.fast, 'wb').write(kept); p.flip('fast', at + byte)
+        p.same('x', x)
+    p.ok('settle'); p.ok('check')
+def full(base):
+    for shape in ('files', 'renames', 'snapshots'):
+        p = Pool(base, 8 << 20); x, big = p.file('x', 2048), p.file('big', 1100000); bigs = made = 0
+        while p.run('put', big, f'big{bigs}')[0] == 0: bigs += 1
+        while True:
+            code, said = p.lines([f'put {x} s{made + j:04d}' for j in range(25)])
+            if code: assert 'no space' in said, said; break
+            made += 25
+        for i in range(60):
+            if shape == 'renames': code, said = p.run('mv', *(('s0001', 'zz') if i % 2 == 0 else ('zz', 's0001')))
+            elif shape == 'snapshots':
+                code, said = p.run('snap', f'n{i}')
+                if not code: code, said = p.run('rm', f's{i:04d}')
+            else: break
+            assert code == 0 or 'no space' in said, said
+        if shape == 'snapshots':
+            for line in p.ok('snaps').splitlines(): p.ok('unsnap', line.split()[-1])
+        for i in range(bigs): p.ok('rm', f'big{i}')
+        p.ok('settle'); p.ok('sweep'); p.ok('put', big, 'again'); p.ok('check'); p.same('again', big)
+        for i in range(60, made): p.ok('rm', f's{i:04d}')
+        p.lose_fast(); p.ok('check')
+def reads(base):
+    p = Pool(base); out = base + '/o'; small = p.file('sm', 100)
+    big = [p.file(f'c{i}', 1048576 + k) for i, k in enumerate((0, 32768, 16384, 8192, 4096, 4096, 4096, 4096))]
+    p.all([f'put {f} b{i}' for i, f in enumerate(big)]); p.ok('settle'); p.ok('put', small, 'first')
+    for i in range(8): p.all([f'get b{i} {out}'] * 2)
+    p.ok('put', small, 'new'); p.ok('mkdir', 'd'); p.ok('rm', 'b0'); p.ok('check')
+def eio(base):
+    inject = lambda call, which, n: (HERE + '/build/inject', call, '/' + which, str(n))
+    for which in ('fast', 'slow'):
+        for call in ('fsync', 'write', 'read'):
+            for n in range(1, 40):
+                p = Pool(base); one, two, big = p.file('one', 60000), p.file('two', 60000), p.file('big', 1100000)
+                p.ok('put', one, 'base')
+                lines = [f'put {one} new', 'settle', f'get nothing {base}/o', f'put {two} other', f'put {big} big', 'rm base', f'put {big} big2', 'settle']
+                code, said = p.lines(lines, 'each', inject=inject(call, which, n))
+                if 'injected' not in said: break
+                failed = {l.split(': ')[1] for l in said.splitlines() if l.startswith('failed: ')}
+                if 'vvafs: ' in said and not failed: failed = set(lines)
+                want = {}
+                for line, name, source in ((lines[0], 'new', one), (lines[3], 'other', two), (lines[4], 'big', big), (lines[6], 'big2', big)):
+                    if line not in failed: want[name] = source
+                p.ok('check')
+                for name, source in want.items(): p.same(name, source)
+                # A failed `rm` may or may not have become durable; anything else must not touch `base`.
+                if lines[5] in failed and p.run('get', 'base', base + '/o')[0] == 0: p.same('base', one)
+                p.lose_fast(); p.ok('check')
+            assert n > 1, f'{call} on {which} was never injected'
+def record(base):
+    p = Pool(base); big, small = p.file('big', 1900000), p.file('small', 60000)
+    p.ok('put', big, 'big'); p.ok('put', small, 'base'); p.ok('settle')
+    p.all([f'get big {base}/o'] * 3)
+    slot = word(p.record('fast'), 64) % 16
+    p.flip('fast', slot * PAGE + 100); p.flip('fast', (slot + 16) * PAGE + 100)
+    p.ok('check'); p.same('base', small); p.ok('put', small, 'more'); p.ok('check'); p.same('big', big)
+
+def main():
+    subprocess.run(['cc', '-O2', HERE + '/tests/inject.c', '-o', HERE + '/build/inject'], check=True)
+    parts = [stale, trailer, full, reads, eio, record]
+    chosen = [f for f in parts if not sys.argv[1:] or f.__name__ in sys.argv[1:]]; bad = 0
+    for part in chosen:
+        base = tempfile.mkdtemp(prefix='vvafs-regress-')
+        try: part(base); print(f'ok     {part.__name__}', flush=True)
+        except AssertionError as e: bad += 1; print(f'FAILED {part.__name__}: {e}', flush=True)
+        finally: shutil.rmtree(base)
+    print(f'regress: {len(chosen)}/{len(parts)} run, {bad} failed, {"complete" if len(chosen) == len(parts) else "partial"}')
+    return 1 if bad else 0
+sys.exit(main())

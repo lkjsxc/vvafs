@@ -67,8 +67,15 @@ fn tell(fs: &mut Fs, host_: &mut Host) {
     fs.pool.notes = Vec::new();
 }
 
-/// Run steps as one commit: all of them, or none.
+/// Run steps as one commit: all of them, or none. A full slow device is swept once and tried again.
 fn group(fs: &mut Fs, host_: &mut Host, steps: &[Vec<String>]) -> Result<(), Fault> {
+    let first = attempt(fs, host_, steps);
+    let last = match first { Err(Fault::Full) => if fs.reclaim()? { attempt(fs, host_, steps) } else { Err(Fault::Full) }, other => other };
+    tell(fs, host_);
+    last
+}
+
+fn attempt(fs: &mut Fs, host_: &mut Host, steps: &[Vec<String>]) -> Result<(), Fault> {
     let before = fs.pool.epoch();
     let change = fs.begin();
     let mut failed: Option<Fault> = None;
@@ -80,7 +87,6 @@ fn group(fs: &mut Fs, host_: &mut Host, steps: &[Vec<String>]) -> Result<(), Fau
         None => {
             let epoch = fs.commit(change)?;
             if epoch != before { host_.say(format!("commit {}\n", epoch).as_str()); }
-            tell(fs, host_);
             Ok(())
         }
     }
@@ -174,7 +180,9 @@ fn run(fast: File, slow: File, entropy: &mut Entropy, host_: &mut Host, words: &
         steps.push(words.to_vec());
         group(&mut fs, host_, &steps)?;
     }
-    fs.pool.save_map()
+    if let Err(fault) = fs.pool.save_map() { host_.say(format!("note: the cache map was not saved: {}\n", fault).as_str()); }
+    tell(&mut fs, host_);
+    Ok(())
 }
 
 fn main(mut world: World) {

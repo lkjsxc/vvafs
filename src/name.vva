@@ -56,16 +56,27 @@ impl Key {
     }
 }
 
+/// What a parent keeps about its child's location trailer: 0 for none. A copy of the same node with
+/// other locations has the same name and another seal.
+#[authority()]
+pub fn seal(trailer: &[u8]) -> usize {
+    if trailer.is_empty() { return 0; }
+    let sum = digest(trailer);
+    let mut value = 0usize;
+    for i in 0..8usize { value = (value << 8) | sum[i] as usize; }
+    value
+}
+
 /// Bytes that matched their name. Nothing outside this module can make one.
 pub sealed struct Block { buffer: Vec<u8>, length: usize }
 
 impl Block {
     /// The block is the first `length` bytes of `buffer`. Of those, the first `named` must match
-    /// `name`; the rest is a location trailer with its own seal. A refused buffer comes back.
+    /// `name` and the rest, the location trailer, must match `trailer`. A refused buffer comes back.
     #[authority()]
-    pub fn admit(buffer: Vec<u8>, length: usize, named: usize, kind: Kind, name: &Name, key: &mut Key) -> Result<Block, Vec<u8>> {
+    pub fn admit(buffer: Vec<u8>, length: usize, named: usize, kind: Kind, name: &Name, trailer: usize, key: &mut Key) -> Result<Block, Vec<u8>> {
         if length > buffer.len() || named > length || named > LARGEST { return Err(buffer); }
-        if key.name(kind, &buffer[..named]) == *name { Ok(Block { buffer, length }) } else { Err(buffer) }
+        if seal(&buffer[named..length]) == trailer && key.name(kind, &buffer[..named]) == *name { Ok(Block { buffer, length }) } else { Err(buffer) }
     }
 
     #[authority()]

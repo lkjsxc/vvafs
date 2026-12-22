@@ -32,7 +32,10 @@ impl Change {
     fn close(self) -> usize { let from = self.from; *from }
 }
 
-pub struct Fs { pub pool: Pool, roots: Slot, tree: Slot, next: usize, changed: bool }
+pub struct Fs { pub pool: Pool, roots: Slot, tree: Slot, next: usize, changed: bool,
+    /// Halves of the slow reserve this change must leave: 2 if it can grow the pool, 1 if it deletes files.
+    leave: usize,
+}
 
 fn refuse<T>(why: String) -> Result<T, Fault> { Err(Fault::Refused(why)) }
 fn damaged<T>(what: String) -> Result<T, Fault> { Err(Fault::Damaged(what)) }
@@ -121,7 +124,7 @@ fn resolve(tree: &mut Slot, pool: &mut Pool, path: &str) -> Result<Inode, Fault>
 impl Fs {
     /// The first tree of a new pool: one empty folder.
     pub fn create(pool: Pool, time: usize) -> Result<Fs, Fault> {
-        let mut fs = Fs { pool, roots: Slot::empty_tree(), tree: Slot::empty_tree(), next: TOP + 1, changed: true };
+        let mut fs = Fs { pool, roots: Slot::empty_tree(), tree: Slot::empty_tree(), next: TOP + 1, changed: true, leave: 0 };
         let change = fs.begin();
         match fs.set(key(TOP, 0u8, b""), inode_value(What::Folder, 0, time), None) {
             Ok(_) => { fs.commit(change)?; }
@@ -132,7 +135,7 @@ impl Fs {
     }
 
     pub fn open(pool: Pool) -> Result<Fs, Fault> {
-        let mut fs = Fs { pool, roots: Slot::none(), tree: Slot::none(), next: 0, changed: false };
+        let mut fs = Fs { pool, roots: Slot::none(), tree: Slot::none(), next: 0, changed: false, leave: 0 };
         fs.reload()?;
         Ok(fs)
     }
@@ -147,13 +150,15 @@ impl Fs {
     }
 
     fn reload(&mut self) -> Result<(), Fault> {
+        self.tree = Slot::none();
+        self.changed = false;
+        self.leave = 0;
         self.roots = Slot::at(self.pool.root());
         let head = tree::find(&mut self.roots, &mut self.pool, b"h")?;
         match head {
             Some(item) => {
                 self.next = word(&item.value, 0);
                 self.tree = Slot { ptr: item.ptr, node: None };
-                self.changed = false;
                 Ok(())
             }
             None => damaged("the root tree has no current entry".to_string()),
@@ -162,6 +167,7 @@ impl Fs {
 
     fn set(&mut self, key: Vec<u8>, value: Vec<u8>, ptr: Option<Ptr>) -> Result<(), Fault> {
         self.changed = true;
+        self.leave = 2;
         tree::insert(&mut self.tree, &mut self.pool, Item { key, value, ptr })
     }
 
@@ -171,22 +177,35 @@ impl Fs {
     pub fn commit(&mut self, change: Change) -> Result<usize, Fault> {
         let from = change.close();
         if !self.changed { return Ok(from); }
-        let head = tree::flush(&mut self.tree, &mut self.pool)?;
-        let value = tree_value(self.next, from + 1, 0);
-        tree::insert(&mut self.roots, &mut self.pool, Item { key: b"h"[..].to_vec(), value, ptr: Some(head) })?;
-        let root = tree::flush(&mut self.roots, &mut self.pool)?;
-        let flushed = self.pool.flush(root, false)?;
-        let epoch = self.pool.publish(flushed)?;
-        self.changed = false;
+        let epoch = match self.write(from) { Ok(epoch) => epoch, Err(fault) => { self.back(); return Err(fault); } };
         // The commit stands whatever happens to the housekeeping after it.
         if place::settle_due(self.pool.unsettled(), self.pool.ring()) {
             if let Err(fault) = self.tidy() {
                 self.pool.notes.push(format!("commit {} is safe, but settling after it failed: {}", epoch, fault));
-                self.pool.rewind();
-                self.reload()?;
             }
         }
         Ok(epoch)
+    }
+
+    fn write(&mut self, from: usize) -> Result<usize, Fault> {
+        let head = tree::flush(&mut self.tree, &mut self.pool)?;
+        let value = tree_value(self.next, from + 1, 0);
+        tree::insert(&mut self.roots, &mut self.pool, Item { key: b"h"[..].to_vec(), value, ptr: Some(head) })?;
+        let root = tree::flush(&mut self.roots, &mut self.pool)?;
+        // No commit may leave the ring with more than the slow device has room for.
+        if !self.pool.fits(self.pool.spare() / 2 * self.leave) { return Err(Fault::Full); }
+        let flushed = self.pool.flush(root, false)?;
+        let epoch = self.pool.publish(flushed)?;
+        self.changed = false;
+        self.leave = 0;
+        Ok(epoch)
+    }
+
+    /// After a failure, show the last commit again. If even that cannot be read, `reload` leaves
+    /// no tree, and every later operation says so.
+    fn back(&mut self) {
+        self.pool.rewind();
+        if let Err(fault) = self.reload() { self.pool.notes.push(format!("the last commit does not load: {}", fault)); }
     }
 
     /// Return to the last commit.
@@ -200,19 +219,23 @@ impl Fs {
     pub fn settle(&mut self) -> Result<(), Fault> {
         if self.changed { return refuse("settle needs a committed tree".to_string()); }
         if self.pool.root().slow != 0 { return Ok(()); }
+        match self.settle_all() { Ok(_) => self.reload(), Err(fault) => { self.back(); Err(fault) } }
+    }
+
+    fn settle_all(&mut self) -> Result<(), Fault> {
         self.roots = Slot::at(self.pool.root());
         let root = tree::settle(&mut self.roots, &mut self.pool)?;
         let below = self.pool.flush_slow(root)?;
         self.pool.publish(below)?;
         let above = self.pool.flush(root, true)?;
         self.pool.publish(above)?;
-        self.reload()
+        Ok(())
     }
 
     /// Settle, making room first if the slow device is full.
     pub fn tidy(&mut self) -> Result<(), Fault> {
         match self.settle() {
-            Err(Fault::Full) => { self.pool.rewind(); self.reload()?; self.sweep()?; self.settle() }
+            Err(Fault::Full) => { self.sweep()?; self.settle() }
             outcome => outcome,
         }
     }
@@ -237,12 +260,19 @@ impl Fs {
         self.pool.sweep(live)
     }
 
-    /// Sweep before an operation that might not fit. Only between operations, when nothing
-    /// written is still unnamed.
+    /// Settle and sweep before an operation that might not fit. Only between operations, when
+    /// nothing written is still unnamed.
     fn make_room(&mut self, length: usize) -> Result<(), Fault> {
-        let need = self.pool.promised() + length + length / 16;
-        if !self.changed && self.pool.slow_room() < need { self.tidy()?; self.sweep()?; }
+        if !self.changed && !self.pool.fits_file(length) { self.reclaim()?; }
         Ok(())
+    }
+
+    /// Get all the slow space there is to get. False if that was already done.
+    pub fn reclaim(&mut self) -> Result<bool, Fault> {
+        if self.pool.just_swept() { return Ok(false); }
+        self.tidy()?;
+        self.sweep()?;
+        Ok(true)
     }
 
     fn parent(&mut self, path: &str) -> Result<(usize, Vec<u8>), Fault> {
@@ -266,6 +296,7 @@ impl Fs {
         prefix.truncate(8);
         tree::scan(&mut self.tree, &mut self.pool, &prefix, &mut items)?;
         self.changed = true;
+        if self.leave == 0 { self.leave = 1; }
         for item in &items { tree::remove(&mut self.tree, &mut self.pool, &item.key)?; }
         Ok(())
     }
@@ -324,6 +355,7 @@ impl Fs {
 
     /// Remove a file or an empty folder.
     pub fn delete(&mut self, path: &str) -> Result<(), Fault> {
+        self.make_room(0)?;
         let (folder, name) = self.parent(path)?;
         let number = match child(&mut self.tree, &mut self.pool, folder, &name)? { Some(number) => number, None => return refuse(format!("{} does not exist", path)) };
         let mut inside: Vec<Item> = Vec::new();
@@ -336,6 +368,7 @@ impl Fs {
 
     /// Move a file or folder. An existing file at the target is replaced.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Fault> {
+        self.make_room(0)?;
         let (old_folder, old_name) = self.parent(from)?;
         let (new_folder, new_name) = self.parent(to)?;
         let number = match child(&mut self.tree, &mut self.pool, old_folder, &old_name)? { Some(number) => number, None => return refuse(format!("{} does not exist", from)) };
@@ -360,15 +393,18 @@ impl Fs {
     /// Name the current tree. Costs one entry; the blocks are shared.
     pub fn snapshot(&mut self, name: &str, time: usize) -> Result<(), Fault> {
         if name.is_empty() || name.len() > 200 || name.contains("/") { return refuse(format!("{:?} is not a usable snapshot name", name)); }
+        self.make_room(0)?;
         let at = snapshot_key(name);
         if tree::find(&mut self.roots, &mut self.pool, &at)?.is_some() { return refuse(format!("snapshot {} exists", name)); }
         let head = tree::flush(&mut self.tree, &mut self.pool)?;
         self.changed = true;
+        self.leave = 2;
         let value = tree_value(self.next, self.pool.epoch() + 1, time);
         tree::insert(&mut self.roots, &mut self.pool, Item { key: at, value, ptr: Some(head) })
     }
 
     pub fn drop_snapshot(&mut self, name: &str) -> Result<(), Fault> {
+        self.make_room(0)?;
         self.changed = true;
         if tree::remove(&mut self.roots, &mut self.pool, &snapshot_key(name))? { Ok(()) } else { refuse(format!("snapshot {} does not exist", name)) }
     }
@@ -411,27 +447,30 @@ impl Fs {
         let mut report = Checked { blocks: 0, bytes: 0, stale: 0, files: 0, folders: 0, trees: 0, faults: Vec::new() };
         let mut seen: HashMap<usize, bool> = HashMap::new();
         let mut extents: Vec<(usize, usize)> = Vec::new();
-        let mut roots = Slot::at(self.pool.root());
-        tree::walk(&mut roots, &mut self.pool, &mut |pool, kind, ptr| {
-            // A copy is known by its place: equal contents may be stored more than once.
-            let place = if ptr.slow != 0 { ptr.slow } else { ptr.fast + (1usize << 63) };
-            if seen.contains_key(&place) { return Ok(false); }
-            seen.insert(place, true);
-            report.blocks += 1;
-            report.bytes += ptr.length;
-            let mut good = false;
-            if ptr.fast != 0 {
-                if pool.inspect(kind, ptr, Role::Fast)? { good = true; }
-                else if ptr.slow == 0 { report.faults.push(format!("ring block at {} has no good copy", ptr.fast)); }
-                else { report.stale += 1; }
-            }
-            if ptr.slow != 0 {
-                extents.push((ptr.slow, ptr.length));
-                if pool.inspect(kind, ptr, Role::Slow)? { good = true; }
-                else { report.faults.push(format!("slow block at {} is damaged{}", ptr.slow, if good { "; the fast copy is good" } else { "" })); }
-            }
-            Ok(good)
-        })?;
+        // The settled tree is what losing the fast device would leave, so it is checked as well.
+        for root in &vec![self.pool.root(), self.pool.settled_root()] {
+            let mut top = Slot::at(*root);
+            tree::walk(&mut top, &mut self.pool, &mut |pool, kind, ptr| {
+                // A copy is known by its place: equal contents may be stored more than once.
+                let place = if ptr.slow != 0 { ptr.slow } else { ptr.fast + (1usize << 63) };
+                if seen.contains_key(&place) { return Ok(false); }
+                seen.insert(place, true);
+                report.blocks += 1;
+                report.bytes += ptr.length;
+                let mut good = false;
+                if ptr.fast != 0 {
+                    if pool.inspect(kind, ptr, Role::Fast)? { good = true; }
+                    else if ptr.slow == 0 { report.faults.push(format!("ring block at {} has no good copy", ptr.fast)); }
+                    else { report.stale += 1; }
+                }
+                if ptr.slow != 0 {
+                    extents.push((ptr.slow, ptr.length));
+                    if pool.inspect(kind, ptr, Role::Slow)? { good = true; }
+                    else { report.faults.push(format!("slow block at {} is damaged{}", ptr.slow, if good { "; the fast copy is good" } else { "" })); }
+                }
+                Ok(good)
+            })?;
+        }
         extents.sort();
         for i in 1..extents.len() {
             let (at, length) = extents[i - 1];

@@ -17,11 +17,11 @@ class Pool:
         for role, tag in (('fast', 1), ('slow', 2)):
             for i in range(32 if role in self.disk else 0):
                 r = self.disk[role][i * PAGE:i * PAGE + 512]
-                if r[:8] == b'VVAFS 1\n' and r[8] == tag and blake(r[:480]) == r[480:] and word(r, 64) % 16 == i % 16:
+                if r[:8] == b'VVAFS 2\n' and r[8] == tag and blake(r[:480]) == r[480:] and word(r, 64) % 16 == i % 16:
                     if role not in best or word(r, 64) > word(best[role], 64): best[role] = r
         r = best['fast' if fast else 'slow']
         self.epoch, self.settled, fast_size = word(r, 64), word(r, 72), word(r, 80)
-        self.root = (r[144:176], word(r, 120), word(r, 128), word(r, 136))
+        self.root = (r[144:176], word(r, 120), word(r, 128), word(r, 136), word(r, 176))
         room = (fast_size // PAGE * 32 + 64 + PAGE - 1) // PAGE * PAGE
         self.base = AREA + room
         self.ring = (fast_size - self.base) // PAGE * PAGE
@@ -31,25 +31,25 @@ class Pool:
         sums = b''.join(struct.pack('<i', sum(map(operator.mul, b, self.key[r:r + len(b)]))) for r in range(16))
         return blake(sums + struct.pack('<QB', len(b), kind))
     def read(self, kind, ptr):
-        name, length, fast, slow = ptr
+        name, length, fast, slow, seal = ptr
         places = [('slow', slow)] if slow else []
         if fast and 'fast' in self.disk: places.append(('fast', self.base + fast % self.ring))
         for role, at in places:
             b = self.disk[role][at:at + length]
             named = length if kind == 1 else int.from_bytes(b[:3], 'little')
-            if self.name(kind, b[:named]) == name: return b
+            trailer = b[named:]
+            if self.name(kind, b[:named]) == name and (int.from_bytes(blake(trailer)[:8], 'big') if trailer else 0) == seal: return b
         raise SystemExit(f'witness: no good copy of a block: fast {fast} slow {slow}')
     def entries(self, ptr):
         b = self.read(2, ptr)
         named, level, count = int.from_bytes(b[:3], 'little'), b[3], int.from_bytes(b[4:6], 'little')
-        assert blake(b[named:-8])[:8] == b[-8:], 'trailer'
         at, place = 8, named
         for _ in range(count):
             k, v, pointed = struct.unpack_from('<HHH', b, at); at += 6
             key, value = b[at:at + k], b[at + k:at + k + v]; at += k + v
             p = None
             if pointed:
-                p = (b[at:at + 32], struct.unpack_from('<I', b, at + 32)[0], word(b, place), word(b, place + 8)); at += 36; place += 16
+                p = (b[at:at + 32], struct.unpack_from('<I', b, at + 32)[0], word(b, place), word(b, place + 8), word(b, place + 16)); at += 36; place += 24
             if level: yield from self.entries(p)
             else: yield key, value, p
         assert at == named, 'length'
