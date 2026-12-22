@@ -1,0 +1,2 @@
+struct P { x: usize }
+fn main(mut out: Stdout) { let q = P { x: 5usize }; let p = &q; let mut n = 0usize; for b in (p.x as usize).to_le_bytes() { n += b as usize; } for b in p.x.to_le_bytes() { n += b as usize; } out.write(format!("{}\n", n).as_bytes()); }

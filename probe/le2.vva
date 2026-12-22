@@ -1,0 +1,1 @@
+fn main(mut out: Stdout) { let mut n = 0usize; for b in 5u16.to_le_bytes() { n += b as usize; } for b in 5u32.to_le_bytes() { n += b as usize; } let v = vec![1u8]; for b in &v { n += *b as usize; } let w = [1u8; 32]; for b in w[..8].iter() { n += *b as usize; } out.write(format!("{}\n", n).as_bytes()); }

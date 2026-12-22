@@ -1,0 +1,13 @@
+fn main(mut world: World) {
+    let mut fast = world.stdin_file().unwrap();
+    let mut slow = world.stdout_file().unwrap();
+    let mut err = world.stderr();
+    let mut buf = [0u8; 4];
+    err.write(format!("seek {:?}\n", fast.seek(8i64, 0u8)).as_bytes());
+    err.write(format!("write {:?}\n", fast.write_all(b"abcd")).as_bytes());
+    err.write(format!("seek {:?}\n", fast.seek(8i64, 0u8)).as_bytes());
+    err.write(format!("read {:?} {:?}\n", fast.read(&mut buf), buf).as_bytes());
+    err.write(format!("sync {:?} {:?}\n", fast.sync(), slow.sync()).as_bytes());
+    err.write(format!("end {:?} trunc {:?}\n", slow.seek(0i64, 2u8), slow.truncate(65536usize)).as_bytes());
+    err.write(format!("lock {:?}\n", slow.lock_exclusive()).as_bytes());
+}

@@ -1,0 +1,90 @@
+//! BLAKE2b-256 (RFC 7693), unkeyed. Rotations are written as shift pairs because
+//! the backend selects a machine rotate for them; `rotate_right` goes through a u128 helper.
+
+const IV: [u64; 8] = [
+    0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64, 0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64,
+    0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64, 0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64,
+];
+
+macro_rules! mix {
+    ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
+        $a = $a.wrapping_add($b).wrapping_add($x);
+        $d = $d ^ $a;
+        $d = ($d >> 32u32) | ($d << 32u32);
+        $c = $c.wrapping_add($d);
+        $b = $b ^ $c;
+        $b = ($b >> 24u32) | ($b << 40u32);
+        $a = $a.wrapping_add($b).wrapping_add($y);
+        $d = $d ^ $a;
+        $d = ($d >> 16u32) | ($d << 48u32);
+        $c = $c.wrapping_add($d);
+        $b = $b ^ $c;
+        $b = ($b >> 63u32) | ($b << 1u32);
+    };
+}
+
+macro_rules! round {
+    ($m:ident [$a0:ident $a1:ident $a2:ident $a3:ident $b0:ident $b1:ident $b2:ident $b3:ident
+      $c0:ident $c1:ident $c2:ident $c3:ident $d0:ident $d1:ident $d2:ident $d3:ident]
+     $s0:literal $s1:literal $s2:literal $s3:literal $s4:literal $s5:literal $s6:literal $s7:literal
+     $s8:literal $s9:literal $sa:literal $sb:literal $sc:literal $sd:literal $se:literal $sf:literal) => {
+        mix!($a0, $b0, $c0, $d0, $m[$s0], $m[$s1]);
+        mix!($a1, $b1, $c1, $d1, $m[$s2], $m[$s3]);
+        mix!($a2, $b2, $c2, $d2, $m[$s4], $m[$s5]);
+        mix!($a3, $b3, $c3, $d3, $m[$s6], $m[$s7]);
+        mix!($a0, $b1, $c2, $d3, $m[$s8], $m[$s9]);
+        mix!($a1, $b2, $c3, $d0, $m[$sa], $m[$sb]);
+        mix!($a2, $b3, $c0, $d1, $m[$sc], $m[$sd]);
+        mix!($a3, $b0, $c1, $d2, $m[$se], $m[$sf]);
+    };
+}
+
+fn compress(h: &mut [u64; 8], block: &[u8], count: u64, last: bool) {
+    let mut m = [0u64; 16];
+    let mut i = 0usize;
+    while i < 16usize {
+        let b = &block[i * 8usize..i * 8usize + 8usize];
+        m[i] = b[0] as u64 | ((b[1] as u64) << 8u32) | ((b[2] as u64) << 16u32) | ((b[3] as u64) << 24u32)
+            | ((b[4] as u64) << 32u32) | ((b[5] as u64) << 40u32) | ((b[6] as u64) << 48u32) | ((b[7] as u64) << 56u32);
+        i += 1usize;
+    }
+    let mut a0 = h[0]; let mut a1 = h[1]; let mut a2 = h[2]; let mut a3 = h[3];
+    let mut b0 = h[4]; let mut b1 = h[5]; let mut b2 = h[6]; let mut b3 = h[7];
+    let mut c0 = IV[0]; let mut c1 = IV[1]; let mut c2 = IV[2]; let mut c3 = IV[3];
+    let mut d0 = IV[4] ^ count; let mut d1 = IV[5];
+    let mut d2 = if last { !IV[6] } else { IV[6] }; let mut d3 = IV[7];
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 11 8 12 0 5 2 15 13 10 14 3 6 7 1 9 4);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 7 9 3 1 13 12 11 14 2 6 5 10 4 0 15 8);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 9 0 5 7 2 4 10 15 14 1 11 12 6 8 3 13);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 2 12 6 10 0 11 8 3 4 13 7 5 15 14 1 9);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    round!(m [a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3] 14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3);
+    h[0] = h[0] ^ a0 ^ c0; h[1] = h[1] ^ a1 ^ c1; h[2] = h[2] ^ a2 ^ c2; h[3] = h[3] ^ a3 ^ c3;
+    h[4] = h[4] ^ b0 ^ d0; h[5] = h[5] ^ b1 ^ d1; h[6] = h[6] ^ b2 ^ d2; h[7] = h[7] ^ b3 ^ d3;
+}
+
+/// The 32-byte digest of `input`.
+#[authority()]
+pub fn digest(input: &[u8]) -> [u8; 32] {
+    let mut h = IV;
+    h[0] = h[0] ^ 0x01010020u64;
+    let mut at = 0usize;
+    while input.len() - at > 128usize {
+        compress(&mut h, &input[at..at + 128usize], (at + 128usize) as u64, false);
+        at += 128usize;
+    }
+    let mut block = [0u8; 128];
+    block[..input.len() - at].copy_from_slice(&input[at..]);
+    compress(&mut h, &block, input.len() as u64, true);
+    let mut out = [0u8; 32];
+    for i in 0..32usize {
+        out[i] = (h[i / 8usize] >> ((i % 8usize) * 8usize)) as u8;
+    }
+    out
+}

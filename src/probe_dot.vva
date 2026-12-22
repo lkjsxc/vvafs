@@ -1,0 +1,27 @@
+use std::simd::i32_dot_u8_i8;
+fn main(mut world: World) {
+    let mut clock = world.clock();
+    let mut out = world.stdout();
+    for size in [4096usize, 16384usize, 65536usize] {
+        let data = vec![255u8; size];
+        let mut key: Vec<i8> = vec![-128i8; size + 15usize];
+        for i in 0..size { key[i] = -128i8; }
+        let a = clock.nanoseconds().unwrap();
+        let mut sum = 0i32;
+        for _ in 0..100usize { for r in 0..16usize { sum = i32_dot_u8_i8(&data, &key[r..r + size]); } }
+        let b = clock.nanoseconds().unwrap();
+        out.write(format!("16 rows over {}: {} MB/s, last {}\n", size, size * 100usize * 1000usize / (b - a), sum).as_bytes());
+        let mut copy = vec![0u8; size];
+        let a = clock.nanoseconds().unwrap();
+        for _ in 0..100usize { copy[..].copy_from_slice(&data); }
+        let b = clock.nanoseconds().unwrap();
+        let same = copy == data;
+        let c = clock.nanoseconds().unwrap();
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(&data);
+        let d = clock.nanoseconds().unwrap();
+        let w = data[..].to_vec();
+        let e = clock.nanoseconds().unwrap();
+        out.write(format!("  copy {} MB/s eq {} {} MB/s extend {} MB/s to_vec {} MB/s {}\n", size * 100usize * 1000usize / (b - a), same, size * 1000usize / (c - b), size * 1000usize / (d - c), size * 1000usize / (e - d), w.len()).as_bytes());
+    }
+}

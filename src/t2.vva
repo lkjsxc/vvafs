@@ -1,0 +1,13 @@
+mod blake2b; mod name; mod record;
+use record::{Record, Role, Ptr, newest};
+use name::Name;
+fn main(mut out: Stdout) {
+    let r = Record { role: Role::Fast, pool: [1u8; 16], seed: [2u8; 32], epoch: 17, settled: 3, fast_size: 5, slow_size: 6, head: 7, tail: 8, slow_end: 9,
+        root: Ptr { name: Name { bytes: [4u8; 32] }, length: 1, fast: 2, slow: 3 } };
+    let e = r.encode();
+    let mut area = vec![0u8; 131072];
+    area[4096..4608].copy_from_slice(&e);
+    area[8192] = 1u8;
+    let f = newest(&area, Role::Fast);
+    out.write(format!("{} {} {}\n", f.newest.unwrap().epoch, f.bad, f.torn_next).as_bytes());
+}

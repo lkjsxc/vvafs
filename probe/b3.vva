@@ -1,0 +1,43 @@
+fn main(mut world: World) {
+    let mut clock = world.clock();
+    let mut out = world.stdout();
+    let mut v = [1u64, 2u64, 3u64, 4u64];
+    let a = clock.nanoseconds().unwrap();
+    let mut i = 0usize;
+    while i < 10000000usize {
+        v[0] = v[0].wrapping_add(v[1]); let x = v[3] ^ v[0]; v[3] = (x >> 32u32) | (x << 32u32);
+        v[2] = v[2].wrapping_add(v[3]); let y = v[1] ^ v[2]; v[1] = (y >> 24u32) | (y << 40u32);
+        i += 1usize;
+    }
+    let b = clock.nanoseconds().unwrap();
+    out.write(format!("array shifts {} ps {}\n", (b - a) / 10000usize, v[0]).as_bytes());
+    let mut p = 1u64; let mut q = 2u64; let mut r = 3u64; let mut s = 4u64;
+    let a = clock.nanoseconds().unwrap();
+    let mut i = 0usize;
+    while i < 10000000usize {
+        p = p.wrapping_add(q); let x = s ^ p; s = (x >> 32u32) | (x << 32u32);
+        r = r.wrapping_add(s); let y = q ^ r; q = (y >> 24u32) | (y << 40u32);
+        i += 1usize;
+    }
+    let b = clock.nanoseconds().unwrap();
+    out.write(format!("locals shifts {} ps {}\n", (b - a) / 10000usize, p).as_bytes());
+    let mut p = 1u64; let mut q = 2u64; let mut r = 3u64; let mut s = 4u64;
+    let a = clock.nanoseconds().unwrap();
+    let mut i = 0usize;
+    while i < 10000000usize {
+        p = p.wrapping_add(q); s = (s ^ p).rotate_right(32u32);
+        r = r.wrapping_add(s); q = (q ^ r).rotate_right(24u32);
+        i += 1usize;
+    }
+    let b = clock.nanoseconds().unwrap();
+    out.write(format!("locals rotate {} ps {}\n", (b - a) / 10000usize, p).as_bytes());
+    let mut p = 1u64; let mut q = 2u64;
+    let a = clock.nanoseconds().unwrap();
+    let mut i = 0usize;
+    while i < 10000000usize {
+        p = (p ^ q) * 0u64 + (p ^ q); q = q ^ (p >> 7u32);
+        i += 1usize;
+    }
+    let b = clock.nanoseconds().unwrap();
+    out.write(format!("plain ops {} ps {}\n", (b - a) / 10000usize, p).as_bytes());
+}

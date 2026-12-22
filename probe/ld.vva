@@ -1,0 +1,4 @@
+struct N { v: Vec<S> } struct S { p: usize, n: Option<Box<N>> }
+fn bad(w: &str) -> Result<&'static mut N, String> { Err(w.to_string()) }
+fn l1<'a>(s: &'a mut S) -> Result<&'a mut N, String> { if s.n.is_none() { s.n = Some(Box::new(N { v: Vec::new() })); } match &mut s.n { Some(b) => Ok(&mut **b), None => Err("x".to_string()) } }
+fn main(mut out: Stdout) { let mut s = S { p: 1usize, n: None }; let r = l1(&mut s).is_ok(); out.write(format!("{}\n", r).as_bytes()); }

@@ -1,0 +1,2 @@
+fn a(s: [u8; 32]) -> usize { let mut n = 0usize; for b in s[..8].iter() { n += *b as usize; } n }
+fn main(mut out: Stdout) { out.write(format!("{}\n", a([1u8; 32])).as_bytes()); }

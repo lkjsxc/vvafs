@@ -1,0 +1,38 @@
+//! Placement policy. Every function here has an empty authority ceiling, and nothing it
+//! returns is trusted: a bad answer can waste time or space, never change what a read returns.
+use crate::name::Kind;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Place { Fast, Slow }
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Admit { Ignore, Remember, Keep }
+
+/// Files at least this large go straight to the slow device: they stream there, and
+/// writing them twice would only wear the fast one.
+pub const STREAM: usize = 1048576;
+
+/// Where a new block goes. Nodes and small files are what a slow disk is worst at.
+#[authority()]
+pub fn choose(kind: Kind, file_size: usize) -> Place {
+    match kind {
+        Kind::Node => Place::Fast,
+        Kind::Data => if file_size >= STREAM { Place::Slow } else { Place::Fast },
+    }
+}
+
+/// What to do with a block just read from the slow device. Data must be read twice before
+/// it earns fast space, so one long scan cannot push out what is in use.
+#[authority()]
+pub fn admit(kind: Kind, seen: bool) -> Admit {
+    if kind == Kind::Node || seen { Admit::Keep } else { Admit::Remember }
+}
+
+/// A fast copy used again when three quarters of the ring has gone by since it was
+/// written is written again at the head instead of being lost.
+#[authority()]
+pub fn renew(age: usize, ring: usize) -> bool { age > ring / 4 * 3 }
+
+/// Copy the unsettled part of the ring to the slow device once it fills half.
+#[authority()]
+pub fn settle_due(unsettled: usize, ring: usize) -> bool { unsettled > ring / 2 }

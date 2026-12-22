@@ -1,0 +1,16 @@
+mod blake2b;
+use blake2b::digest;
+fn hex(b: &[u8]) -> String { let mut s = String::new(); for x in b { s.push_str(&format!("{:02x}", x)); } s }
+fn pair(a: &[u8], b: &[u8]) -> ([u8; 32], [u8; 32]) { par { digest(a), digest(b) } }
+fn main(mut world: World, ) {
+    let mut clock = world.clock();
+    let mut out = world.stdout();
+    out.write(format!("{}\n{}\n", hex(&digest(b"abc")), hex(&digest(&[0u8; 0]))).as_bytes());
+    let data = vec![7u8; 16777216];
+    for _ in 0..3usize {
+    let a = clock.nanoseconds().unwrap();
+    let d = digest(&data);
+    let b = clock.nanoseconds().unwrap();
+    out.write(format!("blake2b {} MB/s {}\n", 16777216usize * 1000 / (b - a), hex(&d)).as_bytes());
+    }
+}

@@ -1,0 +1,2 @@
+fn a(s: &Vec<u8>) -> usize { let mut n = 0usize; for i in 0..3usize { let e = &s[i..]; for b in e { n += *b as usize; } } n }
+fn main(mut out: Stdout) { out.write(format!("{}\n", a(&vec![1u8; 32])).as_bytes()); }

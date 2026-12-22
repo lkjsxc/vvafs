@@ -1,0 +1,70 @@
+//! One image file. All host I/O of the filesystem goes through these four operations.
+
+pub struct Disk {
+    file: File,
+    pub size: usize,
+    pub dirty: bool,
+    pub reads: usize,
+    pub read_bytes: usize,
+    pub writes: usize,
+    pub write_bytes: usize,
+    pub syncs: usize,
+    /// Accesses that did not start where the previous one ended.
+    pub seeks: usize,
+    at: usize,
+}
+
+impl Disk {
+    #[authority(file_close, file_seek)]
+    pub fn new(file: File) -> Result<Disk, i64> {
+        let mut file = file;
+        let size = file.seek(0i64, 2u8)?;
+        Ok(Disk { file, size, dirty: false, reads: 0, read_bytes: 0, writes: 0, write_bytes: 0, syncs: 0, seeks: 0, at: size })
+    }
+
+    #[authority(file_seek)]
+    fn go(&mut self, at: usize) -> Result<(), i64> {
+        if at != self.at { self.seeks += 1; self.file.seek(at as i64, 0u8)?; }
+        Ok(())
+    }
+
+    /// Read exactly `length` bytes. A short image is an error, never a short result.
+    #[authority(file_seek, file_read)]
+    pub fn read(&mut self, at: usize, length: usize) -> Result<Vec<u8>, i64> {
+        self.go(at)?;
+        let mut bytes = vec![0u8; length];
+        let mut have = 0usize;
+        while have < length {
+            let count = self.file.read(&mut bytes[have..])?;
+            if count == 0 { self.at = usize::MAX; return Err(5); }
+            have += count;
+        }
+        self.at = at + length;
+        self.reads += 1;
+        self.read_bytes += length;
+        Ok(bytes)
+    }
+
+    #[authority(file_seek, file_write)]
+    pub fn write(&mut self, at: usize, bytes: &[u8]) -> Result<(), i64> {
+        if at + bytes.len() > self.size { return Err(28); }
+        self.go(at)?;
+        self.at = usize::MAX;
+        self.dirty = true;
+        self.file.write_all(bytes)?;
+        self.at = at + bytes.len();
+        self.writes += 1;
+        self.write_bytes += bytes.len();
+        Ok(())
+    }
+
+    #[authority(file_sync)]
+    pub fn sync(&mut self) -> Result<(), i64> {
+        self.file.sync()?;
+        self.dirty = false;
+        self.syncs += 1;
+        Ok(())
+    }
+
+    pub fn lock(&mut self) -> Result<(), i64> { self.file.lock_exclusive() }
+}

@@ -1,0 +1,171 @@
+//! vvafs: a filesystem in two image files. The launcher script opens the fast image as
+//! descriptor 0 and the slow one as descriptor 1, because no grant opens a file for update.
+//! Reports go to descriptor 2.
+mod blake2b; mod name; mod record; mod disk; mod place; mod fault; mod pool; mod tree; mod fs;
+use disk::Disk;
+use fault::Fault;
+use fs::{Fs, What};
+use pool::Pool;
+
+const USAGE: &str = "usage: vvafs FAST SLOW COMMAND
+  format | rescue                     start a pool, or restart one from the slow image alone
+  put FILE PATH | get PATH FILE       copy in, copy out (PATH may be @SNAPSHOT/PATH)
+  list [PATH] | mkdir PATH | rm PATH | mv FROM TO
+  snap NAME | unsnap NAME | snaps
+  settle | sweep | check | info
+  batch FILE                          one command per line; `commit` ends a group
+";
+
+/// Everything a command may use besides the pool.
+struct Host { files: Directory, clock: Clock, out: Stderr }
+
+impl Host {
+    fn say(&mut self, text: &str) { self.out.write(text.as_bytes()); }
+    fn now(&mut self) -> usize { match self.clock.unix_nanoseconds() { Ok(time) => time, Err(_) => 0 } }
+}
+
+fn text(bytes: &[u8]) -> String { std::text::utf8_lossy(bytes) }
+
+fn host<T>(what: &str, path: &str, result: Result<T, i64>) -> Result<T, Fault> {
+    match result { Ok(value) => Ok(value), Err(errno) => Err(Fault::Io { what: format!("{} {}", what, path), errno }) }
+}
+
+/// Host paths are taken from the root directory, so relative ones are refused by the launcher.
+fn below(path: &str) -> &str { path.trim_start_matches('/') }
+
+fn step(fs: &mut Fs, host_: &mut Host, words: &[String]) -> Result<(), Fault> {
+    let verb = words[0].as_str();
+    let count = words.len();
+    let time = host_.now();
+    if verb == "put" && count == 3 {
+        let mut input = host("open", words[1].as_str(), host_.files.open(below(words[1].as_str())))?;
+        fs.put(words[2].as_str(), &mut input, time)?;
+    } else if verb == "get" && count == 3 {
+        let mut output = host("create", words[2].as_str(), host_.files.create(below(words[2].as_str())))?;
+        fs.get(words[1].as_str(), &mut output)?;
+    } else if verb == "list" && count <= 2 {
+        let path = if count == 2 { words[1].as_str() } else { "" };
+        for item in &fs.list(path)? {
+            let mark = if item.inode.what == What::Folder { "/" } else { "" };
+            host_.say(format!("{:>12} {}{}\n", item.inode.size, text(&item.name), mark).as_str());
+        }
+    } else if verb == "mkdir" && count == 2 { fs.make_folder(words[1].as_str(), time)?;
+    } else if verb == "rm" && count == 2 { fs.delete(words[1].as_str())?;
+    } else if verb == "mv" && count == 3 { fs.rename(words[1].as_str(), words[2].as_str())?;
+    } else if verb == "snap" && count == 2 { fs.snapshot(words[1].as_str(), time)?;
+    } else if verb == "unsnap" && count == 2 { fs.drop_snapshot(words[1].as_str())?;
+    } else if verb == "snaps" && count == 1 {
+        for item in &fs.snapshots()? { host_.say(format!("{:>12} {}\n", record::word(&item.value, 8), text(&item.key[1..])).as_str()); }
+    } else { return Err(Fault::Refused(format!("unknown command {}", words.join(" ")))); }
+    Ok(())
+}
+
+/// Run steps as one commit: all of them, or none.
+fn group(fs: &mut Fs, host_: &mut Host, steps: &[Vec<String>]) -> Result<(), Fault> {
+    let before = fs.pool.epoch();
+    let change = fs.begin();
+    let mut failed: Option<Fault> = None;
+    for words in steps {
+        if let Err(fault) = step(fs, host_, words) { failed = Some(fault); break; }
+    }
+    match failed {
+        Some(fault) => { fs.abandon(change)?; Err(fault) }
+        None => {
+            let epoch = fs.commit(change)?;
+            if epoch != before { host_.say(format!("commit {}\n", epoch).as_str()); }
+            Ok(())
+        }
+    }
+}
+
+fn info(fs: &mut Fs, host_: &mut Host) {
+    let stats = fs.pool.stats;
+    let line = format!("epoch {} settled {} unsettled {} ring {} slow-used {} slow-room {}\n",
+        fs.pool.epoch(), fs.pool.settled(), fs.pool.unsettled(), fs.pool.ring(), fs.pool.slow_used(), fs.pool.slow_room());
+    host_.say(line.as_str());
+    host_.say(format!("fast-hits {} slow-hits {} stale {} admitted {} renewed {} commits {} settles {} sweeps {}\n",
+        stats.fast_hits, stats.slow_hits, stats.stale, stats.admitted, stats.renewed, stats.commits, stats.settles, stats.sweeps).as_str());
+    let (fast, slow) = fs.pool.disks();
+    let a = format!("fast reads {} {} writes {} {} syncs {} seeks {}\n", fast.reads, fast.read_bytes, fast.writes, fast.write_bytes, fast.syncs, fast.seeks);
+    let b = format!("slow reads {} {} writes {} {} syncs {} seeks {}\n", slow.reads, slow.read_bytes, slow.writes, slow.write_bytes, slow.syncs, slow.seeks);
+    host_.say(a.as_str());
+    host_.say(b.as_str());
+}
+
+fn special(fs: &mut Fs, host_: &mut Host, verb: &str) -> Result<bool, Fault> {
+    if verb == "settle" { fs.settle()?; }
+    else if verb == "sweep" { fs.sweep()?; }
+    else if verb == "info" { info(fs, host_); }
+    else if verb == "check" {
+        let report = fs.check()?;
+        for fault in &report.faults { host_.say(format!("fault: {}\n", fault).as_str()); }
+        host_.say(format!("checked {} blocks, {} bytes, {} files, {} folders, {} trees; {} stale cache copies, {} faults\n",
+            report.blocks, report.bytes, report.files, report.folders, report.trees, report.stale, report.faults.len()).as_str());
+        if !report.faults.is_empty() { return Err(Fault::Damaged("check found faults".to_string())); }
+    } else { return Ok(false); }
+    Ok(true)
+}
+
+fn batch(fs: &mut Fs, host_: &mut Host, path: &str) -> Result<(), Fault> {
+    let mut input = host("open", path, host_.files.open(below(path)))?;
+    let bytes = host("read", path, input.read_to_end())?;
+    let script = text(&bytes);
+    let mut steps: Vec<Vec<String>> = Vec::new();
+    for line in script.lines() {
+        let words: Vec<String> = line.split(' ').map(|w| w.to_string()).collect();
+        let alone = words.len() == 1;
+        if alone && words[0] == "commit" { group(fs, host_, &steps)?; steps = Vec::new(); continue; }
+        if alone && (words[0] == "settle" || words[0] == "sweep" || words[0] == "check" || words[0] == "info") {
+            group(fs, host_, &steps)?;
+            steps = Vec::new();
+            special(fs, host_, words[0].as_str())?;
+            continue;
+        }
+        steps.push(words);
+    }
+    group(fs, host_, &steps)
+}
+
+fn run(fast: File, slow: File, entropy: &mut Entropy, host_: &mut Host, words: &[String]) -> Result<(), Fault> {
+    let fast = host("size", "fast image", Disk::new(fast))?;
+    let slow = host("size", "slow image", Disk::new(slow))?;
+    let verb = words[0].as_str();
+    if verb == "format" {
+        let mut pool = [0u8; 16];
+        let mut seed = [0u8; 32];
+        host("fill", "pool number", entropy.fill(&mut pool))?;
+        host("fill", "seed", entropy.fill(&mut seed))?;
+        let time = host_.now();
+        Fs::create(Pool::format(fast, slow, pool, seed)?, time)?;
+        return Ok(());
+    }
+    if verb == "rescue" {
+        let mut fs = Fs::adopt(Pool::rescue(fast, slow)?)?;
+        host_.say(format!("restarted from commit {}; anything newer was only on the lost fast device\n", fs.pool.epoch() - 1).as_str());
+        for note in &fs.pool.notes { host_.say(format!("note: {}\n", note).as_str()); }
+        return fs.pool.save_map();
+    }
+    let mut fs = Fs::open(Pool::open(fast, slow)?)?;
+    for note in &fs.pool.notes { host_.say(format!("note: {}\n", note).as_str()); }
+    if verb == "batch" && words.len() == 2 { batch(&mut fs, host_, words[1].as_str())?; }
+    else if words.len() > 1 || !special(&mut fs, host_, verb)? {
+        let mut steps: Vec<Vec<String>> = Vec::new();
+        steps.push(words.to_vec());
+        group(&mut fs, host_, &steps)?;
+    }
+    fs.pool.save_map()
+}
+
+fn main(mut world: World) {
+    let mut words: Vec<String> = Vec::new();
+    for word in &world.args() { words.push(text(word)); }
+    let mut host_ = Host { files: world.directory("/").unwrap(), clock: world.clock(), out: world.stderr() };
+    if words.is_empty() { host_.say(USAGE); world.set_exit_status(2u8); return; }
+    let fast = world.stdin_file().unwrap();
+    let slow = world.stdout_file().unwrap();
+    let mut entropy = world.entropy();
+    if let Err(fault) = run(fast, slow, &mut entropy, &mut host_, &words) {
+        host_.say(format!("vvafs: {}\n", fault).as_str());
+        world.set_exit_status(1u8);
+    }
+}

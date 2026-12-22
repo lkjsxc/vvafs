@@ -1,0 +1,10 @@
+use std::sha256::{Sha256, digest};
+fn main(mut world: World) {
+    let mut clock = world.clock();
+    let mut out = world.stdout();
+    let data = vec![7u8; 16777216];
+    let a = clock.nanoseconds().unwrap();
+    let d = digest(&data);
+    let b = clock.nanoseconds().unwrap();
+    out.write(format!("sha256 {} MB/s {}\n", 16777216usize * 1000 / (b - a), d[0]).as_bytes());
+}

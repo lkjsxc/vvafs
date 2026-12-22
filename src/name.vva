@@ -1,0 +1,72 @@
+//! Names: every block is known by a 32-byte digest of its contents, and `Block` is the
+//! only type the rest of the program will read contents from.
+//!
+//! The digest is a keyed universal hash (16 Toeplitz rows of an exact byte dot product,
+//! each at most 1/256 likely to miss a change) finished by BLAKE2b. docs/design.md has the argument.
+use std::simd::i32_dot_u8_i8;
+use crate::blake2b::digest;
+
+pub const LARGEST: usize = 65536;
+const ROWS: usize = 16;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Name { pub bytes: [u8; 32] }
+
+impl Name {
+    /// The first eight bytes, enough to look up a cached copy that is then verified.
+    pub fn short(&self) -> u64 {
+        let mut value = 0u64;
+        for i in 0..8usize { value = (value << 8u32) | self.bytes[i] as u64; }
+        value
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Kind { Data, Node }
+
+/// The pool's hash key, expanded only as far as the blocks seen so far need.
+pub struct Key { seed: [u8; 32], stream: Vec<i8> }
+
+impl Key {
+    #[authority()]
+    pub fn new(seed: [u8; 32]) -> Key { Key { seed, stream: Vec::new() } }
+
+    #[authority()]
+    fn grow(&mut self, length: usize) {
+        while self.stream.len() < length + ROWS {
+            let mut input = [0u8; 40];
+            input[..32].copy_from_slice(&self.seed);
+            input[32..].copy_from_slice(&(self.stream.len() as u64).to_le_bytes());
+            for byte in digest(&input) { self.stream.push(byte as i8); }
+        }
+    }
+
+    #[authority()]
+    pub fn name(&mut self, kind: Kind, bytes: &[u8]) -> Name {
+        assert!(bytes.len() <= LARGEST);
+        self.grow(bytes.len());
+        let mut sums = [0u8; 73];
+        for row in 0..ROWS {
+            let sum = i32_dot_u8_i8(bytes, &self.stream[row..row + bytes.len()]);
+            sums[row * 4..row * 4 + 4].copy_from_slice(&sum.to_le_bytes());
+        }
+        sums[64..72].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        sums[72] = match kind { Kind::Data => 1u8, Kind::Node => 2u8 };
+        Name { bytes: digest(&sums) }
+    }
+}
+
+/// Bytes that matched their name. Nothing outside this module can make one.
+pub sealed struct Block { bytes: Vec<u8> }
+
+impl Block {
+    /// The first `named` bytes must match `name`; the rest is a location trailer with its own seal.
+    #[authority()]
+    pub fn admit(bytes: Vec<u8>, named: usize, kind: Kind, name: &Name, key: &mut Key) -> Option<Block> {
+        if named > bytes.len() || named > LARGEST { return None; }
+        if key.name(kind, &bytes[..named]) == *name { Some(Block { bytes }) } else { None }
+    }
+
+    #[authority()]
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+}

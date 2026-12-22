@@ -1,0 +1,515 @@
+//! Files, folders and snapshots as entries of one ordered tree.
+//!
+//! Keys start with an inode number, big-endian, then a tag:
+//!   0 inode (kind, size, time)   1 name -> child   2 contents held in the tree   3 offset -> data block
+//! The root tree maps "h" to the current tree and "s" + name to each snapshot's tree.
+use std::collections::HashMap;
+use crate::fault::Fault;
+use crate::name::{Kind, LARGEST};
+use crate::pool::Pool;
+use crate::record::{Ptr, Role, put_word, word};
+use crate::place;
+use crate::tree::{Item, Slot, TREE};
+use crate::tree;
+
+const TOP: usize = 1;
+/// Contents up to this size live in the leaf beside their inode.
+const INLINE: usize = 2048;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum What { File, Folder }
+
+#[derive(Copy, Clone)]
+pub struct Inode { pub number: usize, pub what: What, pub size: usize, pub time: usize }
+
+pub struct Listed { pub name: Vec<u8>, pub inode: Inode }
+
+/// An operation has begun: it must end in `commit` or `abandon`. Forgetting both does not compile.
+pub linear struct Change { from: Box<usize> }
+
+impl Change {
+    fn from(epoch: usize) -> Change { Change { from: Box::new(epoch) } }
+    fn close(self) -> usize { let from = self.from; *from }
+}
+
+pub struct Fs { pub pool: Pool, roots: Slot, tree: Slot, next: usize, changed: bool }
+
+fn refuse<T>(why: String) -> Result<T, Fault> { Err(Fault::Refused(why)) }
+fn damaged<T>(what: String) -> Result<T, Fault> { Err(Fault::Damaged(what)) }
+
+#[authority()]
+fn key(inode: usize, tag: u8, rest: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..8usize { out.push((inode >> ((7 - i) * 8)) as u8); }
+    out.push(tag);
+    for i in 0..rest.len() { out.push(rest[i]); }
+    out
+}
+
+#[authority()]
+fn big_endian(bytes: &[u8], at: usize) -> usize {
+    let mut value = 0usize;
+    for i in 0..8usize { value = (value << 8) | bytes[at + i] as usize; }
+    value
+}
+
+#[authority()]
+fn offset_key(inode: usize, offset: usize) -> Vec<u8> {
+    let mut tail = [0u8; 8];
+    for i in 0..8usize { tail[i] = (offset >> ((7 - i) * 8)) as u8; }
+    key(inode, 3u8, &tail)
+}
+
+#[authority()]
+fn inode_value(what: What, size: usize, time: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = vec![0u8; 17];
+    put_word(&mut out, 0, size);
+    put_word(&mut out, 8, time);
+    out[16] = match what { What::File => 1u8, What::Folder => 2u8 };
+    out
+}
+
+#[authority()]
+fn read_inode(number: usize, value: &[u8]) -> Option<Inode> {
+    if value.len() != 17 { return None; }
+    let what = if value[16] == 1u8 { What::File } else { What::Folder };
+    Some(Inode { number, what, size: word(value, 0), time: word(value, 8) })
+}
+
+fn tree_value(next: usize, epoch: usize, time: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = vec![0u8; TREE];
+    put_word(&mut out, 0, next);
+    put_word(&mut out, 8, epoch);
+    put_word(&mut out, 16, time);
+    out
+}
+
+/// The parts of a path, refusing any that a folder entry could not hold.
+fn parts(path: &str) -> Result<Vec<Vec<u8>>, Fault> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() { continue; }
+        if part == "." || part == ".." || part.len() > 255 || part.as_bytes().contains(&0u8) {
+            return refuse(format!("{:?} is not a usable name", part));
+        }
+        out.push(part.as_bytes().to_vec());
+    }
+    Ok(out)
+}
+
+fn stat(tree: &mut Slot, pool: &mut Pool, number: usize) -> Result<Inode, Fault> {
+    let found = tree::find(tree, pool, &key(number, 0u8, b""))?;
+    match found {
+        Some(item) => match read_inode(number, &item.value) { Some(inode) => Ok(inode), None => damaged(format!("inode {}", number)) },
+        None => damaged(format!("inode {} is missing", number)),
+    }
+}
+
+fn child(tree: &mut Slot, pool: &mut Pool, folder: usize, name: &[u8]) -> Result<Option<usize>, Fault> {
+    let found = tree::find(tree, pool, &key(folder, 1u8, name))?;
+    Ok(match found { Some(item) => Some(word(&item.value, 0)), None => None })
+}
+
+fn resolve(tree: &mut Slot, pool: &mut Pool, path: &str) -> Result<Inode, Fault> {
+    let mut at = TOP;
+    for part in &parts(path)? {
+        at = match child(tree, pool, at, part)? { Some(next) => next, None => return refuse(format!("{} does not exist", path)) };
+    }
+    stat(tree, pool, at)
+}
+
+impl Fs {
+    /// The first tree of a new pool: one empty folder.
+    pub fn create(pool: Pool, time: usize) -> Result<Fs, Fault> {
+        let mut fs = Fs { pool, roots: Slot::empty_tree(), tree: Slot::empty_tree(), next: TOP + 1, changed: true };
+        let change = fs.begin();
+        match fs.set(key(TOP, 0u8, b""), inode_value(What::Folder, 0, time), None) {
+            Ok(_) => { fs.commit(change)?; }
+            Err(fault) => { fs.abandon(change)?; return Err(fault); }
+        }
+        fs.settle()?;
+        Ok(fs)
+    }
+
+    pub fn open(pool: Pool) -> Result<Fs, Fault> {
+        let mut fs = Fs { pool, roots: Slot::none(), tree: Slot::none(), next: 0, changed: false };
+        fs.reload()?;
+        Ok(fs)
+    }
+
+    /// Bring a pool rebuilt from the slow device into service.
+    pub fn adopt(pool: Pool) -> Result<Fs, Fault> {
+        let mut fs = Fs::open(pool)?;
+        let root = fs.pool.root();
+        let flushed = fs.pool.flush(root, false)?;
+        fs.pool.publish(flushed)?;
+        Ok(fs)
+    }
+
+    fn reload(&mut self) -> Result<(), Fault> {
+        self.roots = Slot::at(self.pool.root());
+        let head = tree::find(&mut self.roots, &mut self.pool, b"h")?;
+        match head {
+            Some(item) => {
+                self.next = word(&item.value, 0);
+                self.tree = Slot { ptr: item.ptr, node: None };
+                self.changed = false;
+                Ok(())
+            }
+            None => damaged("the root tree has no current entry".to_string()),
+        }
+    }
+
+    fn set(&mut self, key: Vec<u8>, value: Vec<u8>, ptr: Option<Ptr>) -> Result<(), Fault> {
+        self.changed = true;
+        tree::insert(&mut self.tree, &mut self.pool, Item { key, value, ptr })
+    }
+
+    pub fn begin(&self) -> Change { Change::from(self.pool.epoch()) }
+
+    /// Make every change since the last commit durable at once.
+    pub fn commit(&mut self, change: Change) -> Result<usize, Fault> {
+        let from = change.close();
+        if !self.changed { return Ok(from); }
+        let head = tree::flush(&mut self.tree, &mut self.pool)?;
+        let value = tree_value(self.next, from + 1, 0);
+        tree::insert(&mut self.roots, &mut self.pool, Item { key: b"h"[..].to_vec(), value, ptr: Some(head) })?;
+        let root = tree::flush(&mut self.roots, &mut self.pool)?;
+        let flushed = self.pool.flush(root, false)?;
+        let epoch = self.pool.publish(flushed)?;
+        self.changed = false;
+        if place::settle_due(self.pool.unsettled(), self.pool.ring()) { self.settle()?; }
+        Ok(epoch)
+    }
+
+    /// Return to the last commit.
+    pub fn abandon(&mut self, change: Change) -> Result<(), Fault> {
+        change.close();
+        self.pool.rewind();
+        self.reload()
+    }
+
+    /// Copy everything committed to the slow device and give it its own record.
+    pub fn settle(&mut self) -> Result<(), Fault> {
+        if self.changed { return refuse("settle needs a committed tree".to_string()); }
+        if self.pool.root().slow != 0 { return Ok(()); }
+        self.roots = Slot::at(self.pool.root());
+        let root = tree::settle(&mut self.roots, &mut self.pool)?;
+        let below = self.pool.flush_slow(root)?;
+        self.pool.publish(below)?;
+        let above = self.pool.flush(root, true)?;
+        self.pool.publish(above)?;
+        self.reload()
+    }
+
+    /// Find slow space no tree uses any more.
+    pub fn sweep(&mut self) -> Result<(), Fault> {
+        self.settle()?;
+        let mut live: Vec<(usize, usize)> = Vec::new();
+        let mut seen: HashMap<usize, bool> = HashMap::new();
+        let mut roots = Slot::at(self.pool.root());
+        tree::walk(&mut roots, &mut self.pool, &mut |_pool, _kind, ptr| {
+            if seen.contains_key(&ptr.slow) { return Ok(false); }
+            seen.insert(ptr.slow, true);
+            live.push((ptr.slow, ptr.length));
+            Ok(true)
+        })?;
+        self.pool.sweep(live)
+    }
+
+    /// Sweep before an operation that might not fit. Only between operations, when nothing
+    /// written is still unnamed.
+    fn make_room(&mut self, length: usize) -> Result<(), Fault> {
+        let need = length + length / 16 + 1048576;
+        if !self.changed && self.pool.slow_room() < need { self.sweep()?; }
+        Ok(())
+    }
+
+    fn parent(&mut self, path: &str) -> Result<(usize, Vec<u8>), Fault> {
+        let mut names = parts(path)?;
+        let last = match names.pop() { Some(name) => name, None => return refuse("the top folder is not a usable target".to_string()) };
+        let mut at = TOP;
+        for name in &names {
+            at = match child(&mut self.tree, &mut self.pool, at, name)? {
+                Some(next) => next,
+                None => return refuse(format!("the folder of {} does not exist", path)),
+            };
+        }
+        let inode = stat(&mut self.tree, &mut self.pool, at)?;
+        if inode.what != What::Folder { return refuse(format!("the parent of {} is not a folder", path)); }
+        Ok((at, last))
+    }
+
+    fn drop_inode(&mut self, number: usize) -> Result<(), Fault> {
+        let mut items: Vec<Item> = Vec::new();
+        let mut prefix = key(number, 0u8, b"");
+        prefix.truncate(8);
+        tree::scan(&mut self.tree, &mut self.pool, &prefix, &mut items)?;
+        self.changed = true;
+        for item in &items { tree::remove(&mut self.tree, &mut self.pool, &item.key)?; }
+        Ok(())
+    }
+
+    /// Store the whole of `input` as `path`, replacing any file there.
+    pub fn put(&mut self, path: &str, input: &mut File, time: usize) -> Result<usize, Fault> {
+        let size = match input.seek(0i64, 2u8) { Ok(size) => size, Err(errno) => return Err(Fault::Io { what: "size input".to_string(), errno }) };
+        if let Err(errno) = input.rewind() { return Err(Fault::Io { what: "rewind input".to_string(), errno }); }
+        self.make_room(size)?;
+        let (folder, name) = self.parent(path)?;
+        if let Some(old) = child(&mut self.tree, &mut self.pool, folder, &name)? {
+            if stat(&mut self.tree, &mut self.pool, old)?.what == What::Folder { return refuse(format!("{} is a folder", path)); }
+            self.drop_inode(old)?;
+        }
+        let number = self.next;
+        self.next += 1;
+        self.set(key(number, 0u8, b""), inode_value(What::File, size, time), None)?;
+        let mut at = 0usize;
+        while at < size {
+            let want = if size - at < LARGEST { size - at } else { LARGEST };
+            let mut bytes = vec![0u8; want];
+            let mut have = 0usize;
+            while have < want {
+                match input.read(&mut bytes[have..]) {
+                    Ok(0) => return refuse("the input shrank while it was read".to_string()),
+                    Ok(count) => { have += count; }
+                    Err(errno) => return Err(Fault::Io { what: "read input".to_string(), errno }),
+                }
+            }
+            if size <= INLINE {
+                self.set(key(number, 2u8, b""), bytes, None)?;
+            } else {
+                let ptr = self.pool.put_data(&bytes, size)?;
+                self.set(offset_key(number, at), Vec::new(), Some(ptr))?;
+            }
+            at += want;
+        }
+        let mut target: Vec<u8> = vec![0u8; 8];
+        put_word(&mut target, 0, number);
+        self.set(key(folder, 1u8, &name), target, None)?;
+        Ok(size)
+    }
+
+    pub fn make_folder(&mut self, path: &str, time: usize) -> Result<(), Fault> {
+        self.make_room(0)?;
+        let (folder, name) = self.parent(path)?;
+        if child(&mut self.tree, &mut self.pool, folder, &name)?.is_some() { return refuse(format!("{} exists", path)); }
+        let number = self.next;
+        self.next += 1;
+        self.set(key(number, 0u8, b""), inode_value(What::Folder, 0, time), None)?;
+        let mut target: Vec<u8> = vec![0u8; 8];
+        put_word(&mut target, 0, number);
+        self.set(key(folder, 1u8, &name), target, None)
+    }
+
+    /// Remove a file or an empty folder.
+    pub fn delete(&mut self, path: &str) -> Result<(), Fault> {
+        let (folder, name) = self.parent(path)?;
+        let number = match child(&mut self.tree, &mut self.pool, folder, &name)? { Some(number) => number, None => return refuse(format!("{} does not exist", path)) };
+        let mut inside: Vec<Item> = Vec::new();
+        tree::scan(&mut self.tree, &mut self.pool, &key(number, 1u8, b""), &mut inside)?;
+        if !inside.is_empty() { return refuse(format!("{} is not empty", path)); }
+        self.drop_inode(number)?;
+        tree::remove(&mut self.tree, &mut self.pool, &key(folder, 1u8, &name))?;
+        Ok(())
+    }
+
+    /// Move a file or folder. An existing file at the target is replaced.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Fault> {
+        let (old_folder, old_name) = self.parent(from)?;
+        let (new_folder, new_name) = self.parent(to)?;
+        let number = match child(&mut self.tree, &mut self.pool, old_folder, &old_name)? { Some(number) => number, None => return refuse(format!("{} does not exist", from)) };
+        if stat(&mut self.tree, &mut self.pool, number)?.what == What::Folder {
+            let mut at = TOP;
+            for part in &parts(to)? {
+                if at == number { return refuse(format!("{} is inside {}", to, from)); }
+                at = match child(&mut self.tree, &mut self.pool, at, part)? { Some(next) => next, None => break };
+            }
+        }
+        if let Some(there) = child(&mut self.tree, &mut self.pool, new_folder, &new_name)? {
+            if there == number { return Ok(()); }
+            if stat(&mut self.tree, &mut self.pool, there)?.what == What::Folder { return refuse(format!("{} is a folder", to)); }
+            self.drop_inode(there)?;
+        }
+        tree::remove(&mut self.tree, &mut self.pool, &key(old_folder, 1u8, &old_name))?;
+        let mut target: Vec<u8> = vec![0u8; 8];
+        put_word(&mut target, 0, number);
+        self.set(key(new_folder, 1u8, &new_name), target, None)
+    }
+
+    /// Name the current tree. Costs one entry; the blocks are shared.
+    pub fn snapshot(&mut self, name: &str, time: usize) -> Result<(), Fault> {
+        if name.is_empty() || name.len() > 200 || name.contains("/") { return refuse(format!("{:?} is not a usable snapshot name", name)); }
+        let at = snapshot_key(name);
+        if tree::find(&mut self.roots, &mut self.pool, &at)?.is_some() { return refuse(format!("snapshot {} exists", name)); }
+        let head = tree::flush(&mut self.tree, &mut self.pool)?;
+        self.changed = true;
+        let value = tree_value(self.next, self.pool.epoch() + 1, time);
+        tree::insert(&mut self.roots, &mut self.pool, Item { key: at, value, ptr: Some(head) })
+    }
+
+    pub fn drop_snapshot(&mut self, name: &str) -> Result<(), Fault> {
+        self.changed = true;
+        if tree::remove(&mut self.roots, &mut self.pool, &snapshot_key(name))? { Ok(()) } else { refuse(format!("snapshot {} does not exist", name)) }
+    }
+
+    pub fn snapshots(&mut self) -> Result<Vec<Item>, Fault> {
+        let mut out: Vec<Item> = Vec::new();
+        tree::scan(&mut self.roots, &mut self.pool, b"s", &mut out)?;
+        Ok(out)
+    }
+
+    /// Split `@snapshot/path` and load that snapshot's tree; any other path uses the current one.
+    fn view(&mut self, path: &str) -> Result<Option<(Slot, String)>, Fault> {
+        if !path.starts_with("@") { return Ok(None); }
+        let rest = &path[1..];
+        let (name, inner) = match rest.split_once("/") { Some((name, inner)) => (name.to_string(), inner.to_string()), None => (rest.to_string(), String::new()) };
+        let found = tree::find(&mut self.roots, &mut self.pool, &snapshot_key(name.as_str()))?;
+        match found {
+            Some(item) => Ok(Some((Slot { ptr: item.ptr, node: None }, inner))),
+            None => refuse(format!("snapshot {} does not exist", name)),
+        }
+    }
+
+    pub fn list(&mut self, path: &str) -> Result<Vec<Listed>, Fault> {
+        match self.view(path)? {
+            Some((tree, inner)) => { let mut tree = tree; list_in(&mut tree, &mut self.pool, inner.as_str()) }
+            None => list_in(&mut self.tree, &mut self.pool, path),
+        }
+    }
+
+    /// Write the contents of `path` to `output`. Every byte written came out of a verified block.
+    pub fn get(&mut self, path: &str, output: &mut File) -> Result<usize, Fault> {
+        match self.view(path)? {
+            Some((tree, inner)) => { let mut tree = tree; get_in(&mut tree, &mut self.pool, inner.as_str(), output) }
+            None => get_in(&mut self.tree, &mut self.pool, path, output),
+        }
+    }
+
+    /// Read every copy of every block and every entry. Returns what is wrong.
+    pub fn check(&mut self) -> Result<Checked, Fault> {
+        let mut report = Checked { blocks: 0, bytes: 0, stale: 0, files: 0, folders: 0, trees: 0, faults: Vec::new() };
+        let mut seen: HashMap<usize, bool> = HashMap::new();
+        let mut extents: Vec<(usize, usize)> = Vec::new();
+        let mut roots = Slot::at(self.pool.root());
+        tree::walk(&mut roots, &mut self.pool, &mut |pool, kind, ptr| {
+            // A copy is known by its place: equal contents may be stored more than once.
+            let place = if ptr.slow != 0 { ptr.slow } else { ptr.fast + (1usize << 63) };
+            if seen.contains_key(&place) { return Ok(false); }
+            seen.insert(place, true);
+            report.blocks += 1;
+            report.bytes += ptr.length;
+            let mut good = false;
+            if ptr.fast != 0 {
+                match pool.inspect(kind, ptr, Role::Fast)? {
+                    Some(_) => { good = true; }
+                    None => if ptr.slow == 0 { report.faults.push(format!("ring block at {} has no good copy", ptr.fast)); } else { report.stale += 1; },
+                }
+            }
+            if ptr.slow != 0 {
+                extents.push((ptr.slow, ptr.length));
+                match pool.inspect(kind, ptr, Role::Slow)? {
+                    Some(_) => { good = true; }
+                    None => { report.faults.push(format!("slow block at {} is damaged{}", ptr.slow, if good { "; the fast copy is good" } else { "" })); }
+                }
+            }
+            Ok(good)
+        })?;
+        extents.sort();
+        for i in 1..extents.len() {
+            let (at, length) = extents[i - 1];
+            if at + length > extents[i].0 && at != extents[i].0 { report.faults.push(format!("slow blocks at {} and {} overlap", at, extents[i].0)); }
+        }
+        if !report.faults.is_empty() { return Ok(report); }
+        let mut trees: Vec<Slot> = vec![Slot { ptr: self.tree.ptr, node: None }];
+        for item in &self.snapshots()? { trees.push(Slot { ptr: item.ptr, node: None }); }
+        while let Some(tree) = trees.pop() {
+            let mut tree = tree;
+            report.trees += 1;
+            let mut items: Vec<Item> = Vec::new();
+            tree::scan(&mut tree, &mut self.pool, b"", &mut items)?;
+            check_tree(&items, &mut report);
+        }
+        Ok(report)
+    }
+}
+
+pub struct Checked {
+    pub blocks: usize, pub bytes: usize, pub stale: usize, pub files: usize, pub folders: usize, pub trees: usize,
+    pub faults: Vec<String>,
+}
+
+/// Every inode has one name, every name an inode, and every file as many bytes as it says.
+#[authority()]
+fn check_tree(items: &[Item], report: &mut Checked) {
+    let mut names: HashMap<usize, usize> = HashMap::new();
+    let mut have: HashMap<usize, usize> = HashMap::new();
+    let mut inodes: Vec<Inode> = Vec::new();
+    names.insert(TOP, 1);
+    for i in 0..items.len() {
+        let item = &items[i];
+        if i > 0 && items[i - 1].key >= item.key { report.faults.push("keys are out of order".to_string()); }
+        if item.key.len() < 9 { report.faults.push("a key is too short".to_string()); continue; }
+        let number = big_endian(&item.key, 0);
+        let tag = item.key[8];
+        if tag == 0u8 {
+            match read_inode(number, &item.value) { Some(inode) => inodes.push(inode), None => report.faults.push(format!("inode {} is malformed", number)) }
+        } else if tag == 1u8 {
+            let child = word(&item.value, 0);
+            let count = match names.get(&child) { Some(count) => *count, None => 0 };
+            names.insert(child, count + 1);
+        } else {
+            let length = match &item.ptr { Some(ptr) => ptr.length, None => item.value.len() };
+            let before = match have.get(&number) { Some(sum) => *sum, None => 0 };
+            if tag == 3u8 && big_endian(&item.key, 9) != before { report.faults.push(format!("inode {} has a gap", number)); }
+            have.insert(number, before + length);
+        }
+    }
+    for inode in &inodes {
+        match names.remove(&inode.number) { Some(1) => {}, _ => report.faults.push(format!("inode {} does not have exactly one name", inode.number)) }
+        let bytes = match have.remove(&inode.number) { Some(sum) => sum, None => 0 };
+        if bytes != inode.size { report.faults.push(format!("inode {} holds {} bytes but says {}", inode.number, bytes, inode.size)); }
+        match inode.what { What::File => { report.files += 1; } What::Folder => { report.folders += 1; } }
+    }
+    if names.len() > 0 { report.faults.push(format!("{} names lead nowhere", names.len())); }
+    if have.len() > 0 { report.faults.push(format!("{} inodes are missing", have.len())); }
+}
+
+fn snapshot_key(name: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = b"s"[..].to_vec();
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn list_in(tree: &mut Slot, pool: &mut Pool, path: &str) -> Result<Vec<Listed>, Fault> {
+    let inode = resolve(tree, pool, path)?;
+    if inode.what != What::Folder { return refuse(format!("{} is not a folder", path)); }
+    let mut items: Vec<Item> = Vec::new();
+    tree::scan(tree, pool, &key(inode.number, 1u8, b""), &mut items)?;
+    let mut out: Vec<Listed> = Vec::new();
+    for item in &items { out.push(Listed { name: item.key[9..].to_vec(), inode: stat(tree, pool, word(&item.value, 0))? }); }
+    Ok(out)
+}
+
+fn get_in(tree: &mut Slot, pool: &mut Pool, path: &str, output: &mut File) -> Result<usize, Fault> {
+    let inode = resolve(tree, pool, path)?;
+    if inode.what != What::File { return refuse(format!("{} is a folder", path)); }
+    let mut written = 0usize;
+    if inode.size <= INLINE {
+        if let Some(item) = tree::find(tree, pool, &key(inode.number, 2u8, b""))? { written += send(output, &item.value)?; }
+    } else {
+        let mut items: Vec<Item> = Vec::new();
+        tree::scan(tree, pool, &key(inode.number, 3u8, b""), &mut items)?;
+        for item in &items {
+            if big_endian(&item.key, 9) != written { return damaged(format!("{} has a gap", path)); }
+            let ptr = match &item.ptr { Some(ptr) => *ptr, None => return damaged(format!("{} has an empty block", path)) };
+            let block = pool.fetch(Kind::Data, &ptr)?;
+            written += send(output, block.bytes())?;
+        }
+    }
+    if written != inode.size { return damaged(format!("{} is {} bytes, not {}", path, written, inode.size)); }
+    Ok(written)
+}
+
+fn send(output: &mut File, bytes: &[u8]) -> Result<usize, Fault> {
+    match output.write_all(bytes) { Ok(_) => Ok(bytes.len()), Err(errno) => Err(Fault::Io { what: "write output".to_string(), errno }) }
+}
