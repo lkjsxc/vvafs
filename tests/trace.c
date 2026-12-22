@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
                 snprintf(link, sizeof link, "/proc/%d/fd/%d", pid, (int)r.rdi);
                 n = readlink(link, path, sizeof path);
                 if (n > 0 && path[0] == '/' && (int)r.rdi != 2) at = position(pid, (int)r.rdi);
-                if (kill_at && ++writes == kill_at) { kill(pid, SIGKILL); waitpid(pid, &status, 0); fclose(log); return 0; }
+                if (kill_at && ++writes == kill_at) { kill(pid, SIGKILL); waitpid(pid, &status, 0); fclose(log); return 137; }
             }
             if (r.orig_rax == SYS_pwrite64 || r.orig_rax == SYS_writev || r.orig_rax == SYS_ftruncate || r.orig_rax == SYS_fallocate) {
                 fprintf(stderr, "trace: unexpected syscall %lld\n", (long long)r.orig_rax); kill(pid, SIGKILL); return 125;

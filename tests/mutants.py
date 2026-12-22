@@ -21,7 +21,7 @@ S = [
  ('no slow sync before the record', 'pool.vva', 'if self.slow.dirty { io("sync slow", self.slow.sync())?; }', '', 'crash'),
  ('no sync after the record', 'pool.vva', 'io("sync fast record", self.fast.sync())?;\n                self.record', 'self.record', 'crash'),
  ('one record copy written', 'pool.vva', '    disk.write(slot * SLOT, &bytes)?;\n    disk.write((slot + SLOTS) * SLOT, &bytes)', '    disk.write(slot * SLOT, &bytes)', 'flip'),
- ('ring overwrites unsettled blocks', 'pool.vva', 'if start + round_up(length) > oldest + self.ring { None }', 'if start > usize::MAX - self.ring { None }', 'full'),
+ ('ring overwrites unsettled blocks', 'pool.vva', 'if start + round_up(length) > oldest + self.ring { None }', 'if start > usize::MAX - self.ring { None }', 'regress'),
  ('settle without a slow record', 'fs.vva', 'let below = self.pool.flush_slow(root)?;\n        self.pool.publish(below)?;', '', 'crash'),
  ('slow record before the slow sync', 'pool.vva', 'self.poisoned = true;\n        io("sync slow", self.slow.sync())?;', 'self.poisoned = true;', 'crash'),
  ('ignore the slow record\'s space', 'pool.vva', 'if below.slow_end > record.slow_end { record.slow_end = below.slow_end; }', '', 'crash'),
@@ -39,10 +39,11 @@ S = [
 ]
 def main():
     jobs = sys.argv[1] if len(sys.argv) > 1 else '3'
+    only = sys.argv[2:]  # words from the names of the bugs to run
     wrong = done = 0
-    plan = [m for m in S if m[4]]
+    plan = [m for m in S if m[4] and (not only or any(w in m[0] for w in only))]
     for m in S:
-        if not m[4]: print(f'NOT RUN {m[0]}: no test here is known to catch it')
+        if not m[4]: print(f'NOT RUN {m[0]}: unreachable today: every sweep follows a settle, and the room check keeps a settle from running out of space')
     broken = [m[0] for m in plan if open(f'{HERE}/src/{m[1]}').read().count(m[2]) != 1]
     if broken or jobs == 'plan': print('patterns that do not match once:', broken); return 1 if broken else 0
     for name, file, old, new, expect in plan:
@@ -69,12 +70,12 @@ def main():
                     t = subprocess.run(command, capture_output=True, text=True, env=env)
                     if t.returncode:
                         found.append(part)
-                        if not why: why = next((l.strip() for l in (t.stdout + t.stderr).splitlines() if l.startswith('  ')), (t.stdout + t.stderr).strip()[-120:])[:170]
+                        if not why: why = next((l.strip() for l in (t.stdout + t.stderr).splitlines() if l.startswith(('  ', 'FAILED'))), (t.stdout + t.stderr).strip()[-120:])[:170]
                 if found: got = '+'.join(found)
             good = got == expect or (expect in got.split('+'))
             done += 1; wrong += not good
             print(f'{"ok     " if good else "WRONG  "} {name}: {got} (claimed {expect}) | {why}', flush=True)
         finally: shutil.rmtree(d)
-    print(f'mutants: {done}/{len(plan)} run, {wrong} claims wrong, {"complete" if done == len(plan) else "partial"}')
+    print(f'mutants: {done}/{len(plan)} run, {wrong} claims wrong, {"complete" if done == len(plan) and not only else "partial"}')
     return 1 if wrong or done != len(plan) else 0
 sys.exit(main())

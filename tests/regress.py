@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Bugs an independent review found in the first version, each as the shortest sequence that showed it.
+"""Bugs an independent review found in the first version, each as the shortest sequence that showed it,
+and cases that seeded bugs once slipped through.
 
 stale    a cached copy of a node with older locations must not steer a settle or a sweep
 trailer  a damaged location trailer in the SSD copy of a node costs a read of the HDD copy, no more
@@ -7,6 +8,8 @@ full     whatever fills the slow device, deleting makes room again
 reads    reading files never blocks a later change
 eio      one failed read, write or sync loses no acknowledged file, and nothing is written after a failed sync
 record   the settled commit is still found when the SSD's record of it is lost
+nodes    a group whose nodes do not fit in the ring is refused and harms nothing older
+start    format or rescue killed at any write leaves a pool that opens, or one that can be started again
 """
 import os, random, shutil, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,6 +66,14 @@ def trailer(base):
         open(p.fast, 'wb').write(kept); p.flip('fast', at + byte)
         p.same('x', x)
     p.ok('settle'); p.ok('check')
+    # Damaged locations must not travel into a later commit through a snapshot nobody touches.
+    p = Pool(base); y = p.file('y', 3000); p.ok('put', x, 'x'); p.ok('snap', 's'); p.ok('put', y, 'x'); p.ok('settle')
+    r = p.record('fast'); length, fast = word(r, 120), word(r, 128); at = p.front + fast % p.ring
+    kept, below = open(p.fast, 'rb').read(), open(p.slow, 'rb').read()
+    named = int.from_bytes(kept[at:at + 3], 'little'); assert 8 <= named < length, (named, length)
+    for byte in range(named, length):
+        open(p.fast, 'wb').write(kept); open(p.slow, 'wb').write(below); p.flip('fast', at + byte)
+        p.ok('put', x, 'z'); p.ok('settle'); p.lose_fast(); p.ok('check'); p.same('@s/x', x); p.same('x', y)
 def full(base):
     for shape in ('files', 'renames', 'snapshots'):
         p = Pool(base, 8 << 20); x, big = p.file('x', 2048), p.file('big', 1100000); bigs = made = 0
@@ -90,6 +101,10 @@ def reads(base):
     p.all([f'put {f} b{i}' for i, f in enumerate(big)]); p.ok('settle'); p.ok('put', small, 'first')
     for i in range(8): p.all([f'get b{i} {out}'] * 2)
     p.ok('put', small, 'new'); p.ok('mkdir', 'd'); p.ok('rm', 'b0'); p.ok('check')
+    # The same inside one process, where the ring's head is not read back from the saved map.
+    p.ok('settle')
+    p.all([f'put {small} again', 'commit'] + [f'get b{i} {out}' for i in range(1, 8) for _ in 'ab'] + [f'put {small} last', 'commit'])
+    p.ok('check'); p.same('last', small)
 def eio(base):
     inject = lambda call, which, n: (HERE + '/build/inject', call, '/' + which, str(n))
     for which in ('fast', 'slow'):
@@ -118,10 +133,35 @@ def record(base):
     slot = word(p.record('fast'), 64) % 16
     p.flip('fast', slot * PAGE + 100); p.flip('fast', (slot + 16) * PAGE + 100)
     p.ok('check'); p.same('base', small); p.ok('put', small, 'more'); p.ok('check'); p.same('big', big)
+def nodes(base):
+    p = Pool(base); x, data = p.file('x', 2000), p.file('data', 60000)
+    p.ok('put', data, 'base')
+    code, said = p.lines([f'put {x} n{i:04d}' for i in range(1200)])
+    assert code == 1 and 'full of unsettled' in said, (code, said[-200:])
+    p.ok('check'); p.same('base', data)
+    assert p.run('get', 'n0000', base + '/o')[0] == 1, 'part of a refused group is visible'
+    p.ok('put', data, 'after'); p.ok('settle'); p.ok('check'); p.same('after', data); p.same('base', data)
+def start(base):
+    p = Pool(base); x = p.file('x', 60000); p.ok('put', x, 'x'); p.ok('settle'); below = open(p.slow, 'rb').read()
+    for verb in ('format', 'rescue'):
+        for n in range(1, 200):
+            p.blank(p.fast, 2 << 20); p.blank(p.slow, 32 << 20)
+            if verb == 'rescue': open(p.slow, 'wb').write(below)
+            code, said = p.run(verb, inject=(HERE + '/build/trace', '-k', str(n), base + '/log'))
+            if code == 0: break
+            assert code == 137, said
+            if p.run('info')[0]:
+                if verb == 'format': p.blank(p.fast, 2 << 20); p.blank(p.slow, 32 << 20)
+                p.ok(verb)
+            p.ok('check')
+            if verb == 'rescue': p.same('x', x)
+            p.ok('put', x, 'more'); p.ok('settle'); p.ok('check'); p.same('more', x)
+        assert 1 < n < 199, f'{verb}: {n}'
 
 def main():
     subprocess.run(['cc', '-O2', HERE + '/tests/inject.c', '-o', HERE + '/build/inject'], check=True)
-    parts = [stale, trailer, full, reads, eio, record]
+    subprocess.run(['cc', '-O2', HERE + '/tests/trace.c', '-o', HERE + '/build/trace'], check=True)
+    parts = [stale, trailer, full, reads, eio, record, nodes, start]
     chosen = [f for f in parts if not sys.argv[1:] or f.__name__ in sys.argv[1:]]; bad = 0
     for part in chosen:
         base = tempfile.mkdtemp(prefix='vvafs-regress-')

@@ -10,7 +10,8 @@ kill:   really kill the process as it enters every write.
 flip:   change bits in the final images. Every answer must be the right bytes or a refusal. One bit
         in a record, or anywhere on the SSD of a settled pool, must not cost even a refusal.
 mix:    swap in older images of one device. A fast image from since the last settle carries nothing
-        that shows its age, so it may open, but only as a whole earlier commit.
+        that shows its age, so it may open, but only as a whole earlier commit. Any older image of
+        either device must be refused when the pool is opened, before a file is asked for.
 
 Prints one summary line per part; exits 1 on any violation, or if a part did not cover its plan.
 """
@@ -248,14 +249,14 @@ def twice_one(job):
     fresh, script = base + '/second', base + '/script2'
     data = content(index, 60000)
     open(fresh, 'wb').write(data)
-    lines = ['sweep', f'put {fresh} second', 'commit', f'put {fresh} second2', 'commit', 'settle', 'sweep', f'put {fresh} second3', 'commit']
+    # `info` may finish an interrupted settle, so it belongs inside the traced run.
+    lines = ['info', 'sweep', f'put {fresh} second', 'commit', f'put {fresh} second2', 'commit', 'settle', 'sweep', f'put {fresh} second3', 'commit']
     open(script, 'w').write('\n'.join(lines) + '\n')
-    run(paths['fast'], paths['slow'], ['info'], text=base + '/text')
-    begun = int(open(base + '/text').read().split('epoch ')[1].split()[0])
     code = run(paths['fast'], paths['slow'], ['batch', script], trace=[base + '/log2'], text=base + '/text')
     if code: return 1, [f'event {index}: the second process failed: ' + open(base + '/text').read()[-200:]]
     names = {os.path.realpath(p): n for n, p in paths.items()} | {os.path.realpath(base + '/text'): 'text'}
     after = [(t, names[n], o, d) for t, n, o, d in parse(base + '/log2') if n in names]
+    begun = int(open(base + '/text').read().split('epoch ')[1].split()[0])
     known = [e for e in models if e <= begun]
     state = (models[max(known)] if known else Model()).copy()
     later = dict(models)
@@ -418,6 +419,11 @@ def main():
         shutil.rmtree(ROOT)
 
 
+def newest_epoch(image):
+    found = [struct.unpack_from('<Q', image, i * 4096 + 64)[0] for i in range(32) if image[i * 4096:i * 4096 + 8] == b'VVAFS 2\n']
+    return max(found) if found else 0
+
+
 def mix(base, start, events, final, models, top):
     """Pair each device's final image with every older synced image of the other."""
     disk = {'fast': bytearray(start[0]), 'slow': bytearray(start[1])}
@@ -438,6 +444,11 @@ def mix(base, start, events, final, models, top):
             open(paths[old], 'wb').write(image); open(paths[other], 'wb').write(final[other])
             complaint = verify(paths['fast'], paths['slow'], base, models, settled if old == 'fast' else top, top, False)
             done += 1
+            # The commit just before the settle has the settled tree, so that fast image may open.
+            if newest_epoch(image) < (settled - 1 if old == 'fast' else settled):
+                if complaint and complaint.startswith('refused: '): refused += 1
+                else: bad.append(f'old {old} at commit {newest_epoch(image)} was not refused at open: {complaint}')
+                continue
             if complaint is None: older += old == 'fast'; continue
             if complaint.startswith('refused: '): refused += 1
             elif 'damaged' in complaint and 'WRONG' not in complaint: refused += 1
