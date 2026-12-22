@@ -15,7 +15,7 @@ S = [
  ('return bytes read but not verified', 'pool.vva', 'match verify(buffer, kind, ptr, &mut self.key) {', 'match Ok(Block { buffer, length: ptr.length }) {', 'refused'),
  ('decode a node from raw bytes', 'tree.vva', 'slot.node = Some(Box::new(Node::decode(&block)?));', 'slot.node = Some(Box::new(Node::decode(block.bytes())?));', 'refused'),
  ('let the placement policy sync a disk', 'place.vva', 'pub fn renew(age: usize, ring: usize) -> bool { age > ring / 4 * 3 }', 'pub fn renew(age: usize, ring: usize) -> bool { age > ring / 4 * 3 }\n#[authority()]\npub fn hurry(disk: &mut crate::disk::Disk) -> bool { disk.sync().is_ok() }', 'refused'),
- ('let a read path write', 'disk.vva', 'self.read_bytes += length;', 'self.read_bytes += length; self.file.write_all(&bytes)?;', 'refused'),
+ ('let a read path write', 'disk.vva', 'self.read_bytes += length;', 'self.read_bytes += length; self.file.write_all(&bytes[..])?;', 'refused'),
  # Bugs that type-check. The tests have to find these.
  ('no sync before the record', 'pool.vva', 'io("sync fast", self.fast.sync())?;', '', 'crash'),
  ('no slow sync before the record', 'pool.vva', 'if self.slow.dirty { io("sync slow", self.slow.sync())?; }', '', 'crash'),

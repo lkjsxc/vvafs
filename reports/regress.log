@@ -4,4 +4,6 @@ ok     full
 ok     reads
 ok     eio
 ok     record
-regress: 6/6 run, 0 failed, complete
+ok     nodes
+ok     start
+regress: 8/8 run, 0 failed, complete

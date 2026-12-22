@@ -1,0 +1,9 @@
+24000 reads of 449 MB; ring 17 MB
+no fast device: 24000 slow reads, 449 MB, modelled slow-disk time 194 s
+simulated LRU: 11476 slow reads, 228 MB, modelled slow-disk time 93 s
+vvafs: 10576 slow reads, 210 MB, modelled slow-disk time 86 s
+epoch 92 settled 92 unsettled 0 ring 16510976 slow-used 88776704 slow-room 179527680
+fast-hits 13494 slow-hits 10575 stale 738 admitted 1671 renewed 1158 commits 0 settles 0 sweeps 0
+fast reads 13497 240441076 writes 2831 55530165 syncs 1 seeks 16326
+slow reads 10576 209733217 writes 0 0 syncs 0 seeks 10575
+policy: complete
