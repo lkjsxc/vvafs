@@ -1,0 +1,3 @@
+fn total(v: &[u8]) -> usize { v.len() }
+fn f() -> (Vec<u8>, usize) { let mut out: Vec<u8> = Vec::new(); let mut p: Vec<u8> = Vec::new(); p.push(3u8); let n = total(&p); for b in &p { out.push(*b); } (out, n) }
+fn main(mut out: Stdout) { out.write(format!("{:?}\n", f()).as_bytes()); }

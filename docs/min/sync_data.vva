@@ -1,0 +1,1 @@
+fn main(mut d: Directory, mut out: Stdout) { let mut f = d.create("fresh").unwrap(); out.write(format!("{:?}\n", f.sync_data()).as_bytes()); }

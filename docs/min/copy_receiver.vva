@@ -1,0 +1,1 @@
+fn main(mut out: Stdout) { let mut a = [0u8; 4]; let mut v = vec![0u8; 4]; a.copy_from_slice(b"abcd"); v.copy_from_slice(&a); out.write(&v); }

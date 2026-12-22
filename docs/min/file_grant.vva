@@ -1,0 +1,2 @@
+// Wanted: --grant disk=image, one existing file and nothing else.
+fn main(mut disk: File, mut out: Stdout) { out.write(format!("{:?}\n", disk.seek(0i64, 2u8)).as_bytes()); }

@@ -1,0 +1,2 @@
+// Wanted: the thread grant beside World.
+fn main(mut world: World, threads: Threads) { world.stdout().write(b"ok\n"); }

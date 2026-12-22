@@ -21,11 +21,13 @@ pub fn choose(kind: Kind, file_size: usize) -> Place {
     }
 }
 
-/// What to do with a block just read from the slow device. Data must be read twice before
-/// it earns fast space, so one long scan cannot push out what is in use.
+/// What to do with a block just read from the slow device. `since` is how many bytes the slow
+/// device has served since it last served this one. Data earns fast space by returning before a
+/// ring's worth has gone by, so neither a long scan nor a slow trickle pushes out what is in use.
 #[authority()]
-pub fn admit(kind: Kind, seen: bool) -> Admit {
-    if kind == Kind::Node || seen { Admit::Keep } else { Admit::Remember }
+pub fn admit(kind: Kind, since: Option<usize>, ring: usize) -> Admit {
+    if kind == Kind::Node { return Admit::Keep; }
+    match since { Some(bytes) => if bytes <= ring { Admit::Keep } else { Admit::Remember }, None => Admit::Remember }
 }
 
 /// A fast copy used again when three quarters of the ring has gone by since it was

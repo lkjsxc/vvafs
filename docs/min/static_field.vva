@@ -1,0 +1,2 @@
+enum Fault { Io(&'static str, i64) }
+fn main(mut out: Stdout) { match Fault::Io("read", 5i64) { Fault::Io(what, errno) => { out.write(format!("{} {}\n", what, errno).as_bytes()); } } }

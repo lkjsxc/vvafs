@@ -1,0 +1,6 @@
+// Wanted: pass the loan on. With a Vec payload the first call works and the second does not.
+pub linear struct Token { list: Vec<usize> }
+impl Token { fn new() -> Token { Token { list: Vec::new() } } fn note(&mut self, n: usize) { self.list.push(n); } fn end(self) -> usize { let l = self.list; l.len() } }
+fn inner(t: &mut Token) { t.note(1usize); }
+fn outer(t: &mut Token) { inner(t); }
+fn main(mut out: Stdout) { let mut t = Token::new(); outer(&mut t); out.write(format!("{}\n", t.end()).as_bytes()); }

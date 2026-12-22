@@ -1,0 +1,2 @@
+// Wanted: change an existing file in place. `open` is read-only and `create` truncates.
+fn main(mut d: Directory, mut out: Stdout) { let mut f = d.open("image").unwrap(); out.write(format!("{:?}\n", f.write_all(b"x")).as_bytes()); }

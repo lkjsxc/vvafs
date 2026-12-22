@@ -1,0 +1,4 @@
+// Wanted: lend a must-consume token to a method that only reads or updates it.
+pub linear struct Token { count: Box<usize> }
+impl Token { fn new() -> Token { Token { count: Box::new(0usize) } } fn more(&mut self) { *self.count += 1usize; } fn end(self) -> usize { let c = self.count; *c } }
+fn main(mut out: Stdout) { let mut t = Token::new(); t.more(); out.write(format!("{}\n", t.end()).as_bytes()); }

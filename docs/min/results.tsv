@@ -1,0 +1,15 @@
+box_field_ok	library/prelude.vva:147:8: E_TYPE generic arguments disagree
+copy_receiver	copy_receiver.vva:1:76: E_UNSUPPORTED array.copy_from_slice requires a mutable slice receiver and Copy elements; help: write bytes[..].copy_from_slice(source) (docs/language.md, Source library)
+fail_helper	fail_helper.vva:4:84: E_BORROW static storage cannot supply an exclusive result
+file_grant	E_ENTRY File entry requires explicit unix: socket authority; ordinary file paths are not grants
+linear_forward	linear_forward.vva:4:27: E_OBLIGATION a linear owner loan must borrow a whole local directly
+linear_loan	linear_loan.vva:1:1: E_OBLIGATION must-consume type cannot be nested or borrowed through this storage
+local_macro	local_macro.vva:1:44: E_UNSUPPORTED_MACRO block-local macro definitions are not supported
+open_update	Err(9)
+read_at	read_at.vva:2:134: E_UNSUPPORTED method read_at on File has 0 applicable implementations; help: use an implemented method or write an explicit loop
+static_field	static_field.vva:1:17: E_UNSUPPORTED static lifetime constraints are implemented only for wholly static function outputs
+sync_data	sync_data.vva:1:114: E_UNSUPPORTED method sync_data on File has 0 applicable implementations; help: use an implemented method or write an explicit loop
+two_array_loops	81
+vec_eq_slice	vec_eq_slice.vva:1:42: E_TYPE equality operand types differ
+vec_insert	[1, 2, 3]
+world_threads	E_ENTRY parameter world requires an owned grantable capability; World must be the only parameter

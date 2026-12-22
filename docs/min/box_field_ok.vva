@@ -1,0 +1,3 @@
+// Wanted: `Ok(node)` where a &mut Box<T> is found and &mut T is expected.
+fn get(slot: &mut Option<Box<usize>>) -> Result<&mut usize, i64> { match slot { Some(node) => Ok(node), None => Err(1i64) } }
+fn main(mut out: Stdout) { let mut s = Some(Box::new(4usize)); out.write(format!("{:?}\n", get(&mut s).is_ok()).as_bytes()); }

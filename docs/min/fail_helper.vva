@@ -1,0 +1,5 @@
+// Wanted: one helper that builds the error for any result type, a loan included.
+struct Bad { why: String }
+fn fail<T>(why: &str) -> Result<T, Bad> { Err(Bad { why: why.to_string() }) }
+fn first(v: &mut Vec<usize>) -> Result<&mut usize, Bad> { if v.is_empty() { return fail("empty"); } Ok(&mut v[0]) }
+fn main(mut out: Stdout) { let mut v = vec![1usize]; match first(&mut v) { Ok(x) => { *x = 7usize; } Err(b) => { out.write(b.why.as_bytes()); } } out.write(format!("{}\n", v[0]).as_bytes()); }

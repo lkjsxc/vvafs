@@ -1,0 +1,2 @@
+// Wanted: read at an offset without moving a shared position.
+fn main(mut d: Directory, mut out: Stdout) { let mut f = d.open("image").unwrap(); let mut b = [0u8; 4]; out.write(format!("{:?}\n", f.read_at(&mut b, 0usize)).as_bytes()); }

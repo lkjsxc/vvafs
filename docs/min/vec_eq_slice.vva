@@ -1,0 +1,2 @@
+fn same(a: &Vec<u8>, b: &[u8]) -> bool { *a == b }
+fn main(mut out: Stdout) { out.write(format!("{}\n", same(&vec![1u8], &[1u8])).as_bytes()); }

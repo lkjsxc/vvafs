@@ -20,7 +20,7 @@ S = [
  ('no slow sync before the record', 'pool.vva', 'if self.slow.dirty { io("sync slow", self.slow.sync())?; }', '', 'crash'),
  ('no sync after the record', 'pool.vva', 'io("sync fast record", self.fast.sync())?;', '', 'crash'),
  ('one record copy written', 'pool.vva', '    disk.write(slot * SLOT, &bytes)?;\n    disk.write((slot + SLOTS) * SLOT, &bytes)', '    disk.write(slot * SLOT, &bytes)', 'flip'),
- ('ring overwrites unsettled blocks', 'pool.vva', 'if start + round_up(length) > self.record.tail + self.ring { None }', 'if start > usize::MAX - self.ring { None }', 'full'),
+ ('ring overwrites unsettled blocks', 'pool.vva', 'if start + round_up(length) > oldest + self.ring { None }', 'if start > usize::MAX - self.ring { None }', 'full'),
  ('settle without a slow record', 'fs.vva', 'let below = self.pool.flush_slow(root)?;\n        self.pool.publish(below)?;', '', 'crash'),
  ('slow record before the slow sync', 'pool.vva', 'self.poisoned = true;\n        io("sync slow", self.slow.sync())?;', 'self.poisoned = true;', 'crash'),
  ('ignore the slow record\'s space', 'pool.vva', 'if below.slow_end > record.slow_end { record.slow_end = below.slow_end; }', '', 'crash'),

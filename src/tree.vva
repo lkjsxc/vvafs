@@ -138,13 +138,6 @@ impl Node {
         low
     }
 
-    fn insert_at(&mut self, at: usize, entry: Entry) {
-        let mut rest: Vec<Entry> = Vec::new();
-        while self.entries.len() > at { rest.push(self.entries.pop().unwrap()); }
-        self.entries.push(entry);
-        while let Some(entry) = rest.pop() { self.entries.push(entry); }
-    }
-
     fn split(&mut self) -> Node {
         let half = self.size() / 2;
         let mut rest: Vec<Entry> = Vec::new();
@@ -218,12 +211,12 @@ fn insert_below(slot: &mut Slot, pool: &mut Pool, item: Item) -> Result<Option<N
         if compare(&item.key, &node.entries[at].key) < 0 { node.entries[at].key = item.key.clone(); }
         if let Some(right) = insert_below(&mut node.entries[at].slot, pool, item)? {
             let key = right.entries[0].key.clone();
-            node.insert_at(at + 1, Entry { key, value: Vec::new(), slot: Slot { ptr: None, node: Some(Box::new(right)) } });
+            node.entries.insert(at + 1, Entry { key, value: Vec::new(), slot: Slot { ptr: None, node: Some(Box::new(right)) } });
         }
     } else {
         let at = node.after(&item.key);
         let entry = Entry { key: item.key, value: item.value, slot: Slot { ptr: item.ptr, node: None } };
-        if at > 0 && node.entries[at - 1].key == entry.key { node.entries[at - 1] = entry; } else { node.insert_at(at, entry); }
+        if at > 0 && node.entries[at - 1].key == entry.key { node.entries[at - 1] = entry; } else { node.entries.insert(at, entry); }
     }
     let right = if node.size() > LIMIT { Some(node.split()) } else { None };
     slot.ptr = None;

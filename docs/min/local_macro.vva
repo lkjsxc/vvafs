@@ -1,0 +1,1 @@
+fn main(mut out: Stdout) { let x = 2usize; macro_rules! twice { () => { x * 2usize }; } out.write(format!("{}\n", twice!()).as_bytes()); }
