@@ -176,6 +176,7 @@ fn load<'a>(slot: &'a mut Slot, pool: &mut Pool) -> Result<&'a mut Node, Fault> 
         let ptr = match &slot.ptr { Some(ptr) => *ptr, None => return Err(Fault::Damaged("a tree has no root".to_string())) };
         let block = pool.fetch(Kind::Node, &ptr)?;
         slot.node = Some(Box::new(Node::decode(&block)?));
+        pool.reuse(block.release());
     }
     match &mut slot.node { Some(node) => Ok(&mut **node), None => Err(Fault::Damaged("a node did not load".to_string())) }
 }

@@ -8,7 +8,8 @@ crash:  after every write and sync, build the images a power cut could leave: sy
 twice:  kill the process, let a second one work on what the host still shows, then cut the power.
 kill:   really kill the process as it enters every write.
 flip:   change bits in the final images. Every answer must be the right bytes or a refusal.
-mix:    swap in older images of one device.
+mix:    swap in older images of one device. A fast image from since the last settle carries nothing
+        that shows its age, so it may open, but only as a whole earlier commit.
 
 Prints one summary line per part; exits 1 on any violation, or if a part did not cover its plan.
 """
@@ -416,18 +417,19 @@ def mix(base, start, events, final, models, top):
             if n == name: disk[n][o:o + len(d)] = d
         held = [h for h in held if h[0] != name]
         if bytes(disk[name]) != kept[name][-1]: kept[name].append(bytes(disk[name]))
-    done, refused, bad = 0, 0, []
+    done, refused, older, bad = 0, 0, 0, []
+    settled = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n == 'slow' and d[:8] == b'VVAFS 1\n')
     for old, other in (('fast', 'slow'), ('slow', 'fast')):
         for image in kept[old][:-1]:
             paths = {old: base + '/m1', other: base + '/m2'}
             open(paths[old], 'wb').write(image); open(paths[other], 'wb').write(final[other])
-            complaint = verify(paths['fast'], paths['slow'], base, models, top, top, False)
+            complaint = verify(paths['fast'], paths['slow'], base, models, settled if old == 'fast' else top, top, False)
             done += 1
-            if complaint is None: continue
+            if complaint is None: older += old == 'fast'; continue
             if complaint.startswith('refused: '): refused += 1
             elif 'damaged' in complaint and 'WRONG' not in complaint: refused += 1
             else: bad.append(f'old {old}: {complaint}')
-    print(f'mix old and new images: {done} pairs, {refused} refused, {len(bad)} violations, complete')
+    print(f'mix old and new images: {done} pairs, {refused} refused, {older} opened as an earlier whole commit, {len(bad)} violations, complete')
     for line in bad[:12]: print('  ' + line)
     return not bad
 

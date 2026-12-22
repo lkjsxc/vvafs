@@ -57,12 +57,20 @@ pub struct Pool {
     /// Short name to ring position; position zero remembers a single slow read. Never trusted.
     map: HashMap<u64, usize>,
     map_changed: bool,
+    /// Block-sized buffers to use again: filling a new vector costs more than hashing it.
+    buffers: Vec<Vec<u8>>,
     pub notes: Vec<String>,
     pub stats: Stats,
 }
 
 fn io<T>(what: &str, result: Result<T, i64>) -> Result<T, Fault> {
     match result { Ok(value) => Ok(value), Err(errno) => Err(Fault::Io { what: what.to_string(), errno }) }
+}
+
+fn read_all(what: &str, disk: &mut Disk, at: usize, length: usize) -> Result<Vec<u8>, Fault> {
+    let mut bytes = vec![0u8; length];
+    io(what, disk.read(at, &mut bytes))?;
+    Ok(bytes)
 }
 
 fn refuse<T>(why: &str) -> Result<T, Fault> { Err(Fault::Refused(why.to_string())) }
@@ -93,7 +101,7 @@ impl Pool {
         Pool {
             fast, slow, key: Key::new(record.seed), below, confirmed: false, below_confirmed: false, poisoned: false,
             head: record.head, slow_end: record.slow_end, free: Vec::new(), ring, base,
-            map: HashMap::new(), map_changed: false, notes: Vec::new(), stats: Stats::default(), record,
+            map: HashMap::new(), map_changed: false, buffers: Vec::new(), notes: Vec::new(), stats: Stats::default(), record,
         }
     }
 
@@ -102,8 +110,8 @@ impl Pool {
         let mut fast = fast;
         let mut slow = slow;
         if fast.size < 2097152 || slow.size < 2097152 { return refuse("each image must be at least 2 MiB"); }
-        let fast_area = io("read fast records", fast.read(0, AREA))?;
-        let slow_area = io("read slow records", slow.read(0, AREA))?;
+        let fast_area = read_all("read fast records", &mut fast, 0, AREA)?;
+        let slow_area = read_all("read slow records", &mut slow, 0, AREA)?;
         if fast_area.iter().any(|b| *b != 0u8) || slow_area.iter().any(|b| *b != 0u8) {
             return refuse("an image is not blank");
         }
@@ -124,8 +132,8 @@ impl Pool {
         if fast.size < AREA || slow.size < AREA { return refuse("an image is too short to be a pool"); }
         io("lock fast", fast.lock())?;
         io("lock slow", slow.lock())?;
-        let quick = newest(&io("read fast records", fast.read(0, AREA))?, Role::Fast);
-        let large = newest(&io("read slow records", slow.read(0, AREA))?, Role::Slow);
+        let quick = newest(&read_all("read fast records", &mut fast, 0, AREA)?, Role::Fast);
+        let large = newest(&read_all("read slow records", &mut slow, 0, AREA)?, Role::Slow);
         let mut notes: Vec<String> = Vec::new();
         if quick.bad > 0 { notes.push(format!("{} damaged record copies on the fast device", quick.bad)); }
         if large.bad > 0 { notes.push(format!("{} damaged record copies on the slow device", large.bad)); }
@@ -157,10 +165,10 @@ impl Pool {
         if slow.size < AREA { return refuse("the slow image is too short to be a pool"); }
         io("lock fast", fast.lock())?;
         io("lock slow", slow.lock())?;
-        if newest(&io("read fast records", fast.read(0, AREA))?, Role::Fast).newest.is_some() {
+        if newest(&read_all("read fast records", &mut fast, 0, AREA)?, Role::Fast).newest.is_some() {
             return refuse("the fast image still holds a pool; rescue would discard it");
         }
-        let below = newest(&io("read slow records", slow.read(0, AREA))?, Role::Slow);
+        let below = newest(&read_all("read slow records", &mut slow, 0, AREA)?, Role::Slow);
         let old = match below.newest { Some(record) => record, None => return refuse("the slow device has no valid commit record") };
         if old.slow_size != slow.size { return refuse("the slow image has changed size"); }
         let mut record = old;
@@ -188,6 +196,12 @@ impl Pool {
     pub fn slow_room(&self) -> usize { self.record.slow_size - self.slow_end + self.free.iter().map(|e| e.1).sum::<usize>() }
     pub fn fast_room(&self) -> usize { self.record.tail + self.ring - self.head }
     pub fn disks(&self) -> (&Disk, &Disk) { (&self.fast, &self.slow) }
+
+    /// A buffer of `LARGEST` bytes with arbitrary contents.
+    pub fn buffer(&mut self) -> Vec<u8> {
+        match self.buffers.pop() { Some(buffer) => buffer, None => vec![0u8; LARGEST] }
+    }
+    pub fn reuse(&mut self, buffer: Vec<u8>) { self.buffers.push(buffer); }
 
     fn physical(&self, position: usize) -> usize { self.base + position % self.ring }
 
@@ -283,15 +297,27 @@ impl Pool {
         let block = self.fetch(Kind::Data, ptr)?;
         let mut moved = *ptr;
         moved.slow = self.write_slow(block.bytes())?;
+        self.reuse(block.release());
         Ok(moved)
+    }
+
+    fn read_block(&mut self, role: Role, at: usize, kind: Kind, ptr: &Ptr) -> Result<Option<Block>, Fault> {
+        let mut buffer = self.buffer();
+        match role {
+            Role::Fast => io("read fast", self.fast.read(at, &mut buffer[..ptr.length]))?,
+            Role::Slow => io("read slow", self.slow.read(at, &mut buffer[..ptr.length]))?,
+        }
+        match verify(buffer, kind, ptr, &mut self.key) {
+            Ok(block) => Ok(Some(block)),
+            Err(buffer) => { self.reuse(buffer); Ok(None) }
+        }
     }
 
     fn try_fast(&mut self, position: usize, kind: Kind, ptr: &Ptr) -> Result<Option<Block>, Fault> {
         if position == 0 || position + ptr.length > self.head || position + self.ring < self.head { return Ok(None); }
         if position % self.ring + ptr.length > self.ring { return Ok(None); }
         let at = self.physical(position);
-        let bytes = io("read fast", self.fast.read(at, ptr.length))?;
-        Ok(verify(bytes, kind, ptr, &mut self.key))
+        self.read_block(Role::Fast, at, kind, ptr)
     }
 
     /// The one way to read contents: every candidate place is only a guess until the name matches.
@@ -316,8 +342,7 @@ impl Pool {
         }
         if mapped != 0 { self.stats.stale += 1; }
         if ptr.slow + ptr.length > self.record.slow_size { return Err(Fault::Damaged("a pointer leaves the slow device".to_string())); }
-        let bytes = io("read slow", self.slow.read(ptr.slow, ptr.length))?;
-        let block = match verify(bytes, kind, ptr, &mut self.key) {
+        let block = match self.read_block(Role::Slow, ptr.slow, kind, ptr)? {
             Some(block) => block,
             None => return Err(Fault::Damaged(format!("slow block at {}", ptr.slow))),
         };
@@ -340,15 +365,13 @@ impl Pool {
     }
 
     /// Read one stated copy, for `check`.
-    pub fn inspect(&mut self, kind: Kind, ptr: &Ptr, role: Role) -> Result<Option<Block>, Fault> {
-        match role {
-            Role::Fast => self.try_fast(ptr.fast, kind, ptr),
-            Role::Slow => {
-                if ptr.slow + ptr.length > self.record.slow_size { return Ok(None); }
-                let bytes = io("read slow", self.slow.read(ptr.slow, ptr.length))?;
-                Ok(verify(bytes, kind, ptr, &mut self.key))
-            }
-        }
+    pub fn inspect(&mut self, kind: Kind, ptr: &Ptr, role: Role) -> Result<bool, Fault> {
+        if ptr.length > LARGEST || ptr.slow + ptr.length > self.record.slow_size { return Ok(false); }
+        let found = match role {
+            Role::Fast => self.try_fast(ptr.fast, kind, ptr)?,
+            Role::Slow => self.read_block(Role::Slow, ptr.slow, kind, ptr)?,
+        };
+        match found { Some(block) => { self.reuse(block.release()); Ok(true) } None => Ok(false) }
     }
 
     /// Put every block written so far on the medium. The result names `root` and nothing newer.
@@ -438,12 +461,12 @@ impl Pool {
 
     /// The saved map has no checksum and is never synced. A wrong entry costs one read.
     fn load_map(&mut self) -> Result<(), Fault> {
-        let head = io("read map", self.fast.read(AREA, 64))?;
+        let head = read_all("read map", &mut self.fast, AREA, 64)?;
         let count = word(&head, 8);
         if word(&head, 0) != MAP_MAGIC || count > (map_room(self.record.fast_size) - 64) / 16 { return Ok(()); }
         let saved = word(&head, 16);
         if saved % PAGE == 0 && saved > self.head && saved <= self.record.tail + self.ring { self.head = saved; }
-        let body = io("read map", self.fast.read(AREA + 64, count * 16))?;
+        let body = read_all("read map", &mut self.fast, AREA + 64, count * 16)?;
         for i in 0..count { self.map.insert(word(&body, i * 16) as u64, word(&body, i * 16 + 8)); }
         Ok(())
     }
@@ -468,12 +491,12 @@ impl Pool {
 }
 
 #[authority()]
-fn verify(bytes: Vec<u8>, kind: Kind, ptr: &Ptr, key: &mut Key) -> Option<Block> {
+fn verify(buffer: Vec<u8>, kind: Kind, ptr: &Ptr, key: &mut Key) -> Result<Block, Vec<u8>> {
     let named = match kind {
-        Kind::Data => bytes.len(),
-        Kind::Node => if bytes.len() < 8 { return None; } else {
-            bytes[0] as usize | ((bytes[1] as usize) << 8) | ((bytes[2] as usize) << 16)
+        Kind::Data => ptr.length,
+        Kind::Node => if ptr.length < 8 { return Err(buffer); } else {
+            buffer[0] as usize | ((buffer[1] as usize) << 8) | ((buffer[2] as usize) << 16)
         },
     };
-    Block::admit(bytes, named, kind, &ptr.name, key)
+    Block::admit(buffer, ptr.length, named, kind, &ptr.name, key)
 }

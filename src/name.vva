@@ -57,16 +57,21 @@ impl Key {
 }
 
 /// Bytes that matched their name. Nothing outside this module can make one.
-pub sealed struct Block { bytes: Vec<u8> }
+pub sealed struct Block { buffer: Vec<u8>, length: usize }
 
 impl Block {
-    /// The first `named` bytes must match `name`; the rest is a location trailer with its own seal.
+    /// The block is the first `length` bytes of `buffer`. Of those, the first `named` must match
+    /// `name`; the rest is a location trailer with its own seal. A refused buffer comes back.
     #[authority()]
-    pub fn admit(bytes: Vec<u8>, named: usize, kind: Kind, name: &Name, key: &mut Key) -> Option<Block> {
-        if named > bytes.len() || named > LARGEST { return None; }
-        if key.name(kind, &bytes[..named]) == *name { Some(Block { bytes }) } else { None }
+    pub fn admit(buffer: Vec<u8>, length: usize, named: usize, kind: Kind, name: &Name, key: &mut Key) -> Result<Block, Vec<u8>> {
+        if length > buffer.len() || named > length || named > LARGEST { return Err(buffer); }
+        if key.name(kind, &buffer[..named]) == *name { Ok(Block { buffer, length }) } else { Err(buffer) }
     }
 
     #[authority()]
-    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    pub fn bytes(&self) -> &[u8] { &self.buffer[..self.length] }
+
+    /// Give the buffer up for reuse. It is ordinary bytes again.
+    #[authority()]
+    pub fn release(self) -> Vec<u8> { self.buffer }
 }

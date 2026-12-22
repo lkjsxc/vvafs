@@ -28,11 +28,11 @@ impl Disk {
         Ok(())
     }
 
-    /// Read exactly `length` bytes. A short image is an error, never a short result.
+    /// Fill `bytes`. A short image is an error, never a short result.
     #[authority(file_seek, file_read)]
-    pub fn read(&mut self, at: usize, length: usize) -> Result<Vec<u8>, i64> {
+    pub fn read(&mut self, at: usize, bytes: &mut [u8]) -> Result<(), i64> {
         self.go(at)?;
-        let mut bytes = vec![0u8; length];
+        let length = bytes.len();
         let mut have = 0usize;
         while have < length {
             let count = self.file.read(&mut bytes[have..])?;
@@ -42,7 +42,7 @@ impl Disk {
         self.at = at + length;
         self.reads += 1;
         self.read_bytes += length;
-        Ok(bytes)
+        Ok(())
     }
 
     #[authority(file_seek, file_write)]

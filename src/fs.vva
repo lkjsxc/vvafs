@@ -284,25 +284,26 @@ impl Fs {
         self.next += 1;
         self.set(key(number, 0u8, b""), inode_value(What::File, size, time), None)?;
         let mut at = 0usize;
+        let mut buffer = self.pool.buffer();
         while at < size {
             let want = if size - at < LARGEST { size - at } else { LARGEST };
-            let mut bytes = vec![0u8; want];
             let mut have = 0usize;
             while have < want {
-                match input.read(&mut bytes[have..]) {
+                match input.read(&mut buffer[have..want]) {
                     Ok(0) => return refuse("the input shrank while it was read".to_string()),
                     Ok(count) => { have += count; }
                     Err(errno) => return Err(Fault::Io { what: "read input".to_string(), errno }),
                 }
             }
             if size <= INLINE {
-                self.set(key(number, 2u8, b""), bytes, None)?;
+                self.set(key(number, 2u8, b""), buffer[..want].to_vec(), None)?;
             } else {
-                let ptr = self.pool.put_data(&bytes, size)?;
+                let ptr = self.pool.put_data(&buffer[..want], size)?;
                 self.set(offset_key(number, at), Vec::new(), Some(ptr))?;
             }
             at += want;
         }
+        self.pool.reuse(buffer);
         let mut target: Vec<u8> = vec![0u8; 8];
         put_word(&mut target, 0, number);
         self.set(key(folder, 1u8, &name), target, None)?;
@@ -420,17 +421,14 @@ impl Fs {
             report.bytes += ptr.length;
             let mut good = false;
             if ptr.fast != 0 {
-                match pool.inspect(kind, ptr, Role::Fast)? {
-                    Some(_) => { good = true; }
-                    None => if ptr.slow == 0 { report.faults.push(format!("ring block at {} has no good copy", ptr.fast)); } else { report.stale += 1; },
-                }
+                if pool.inspect(kind, ptr, Role::Fast)? { good = true; }
+                else if ptr.slow == 0 { report.faults.push(format!("ring block at {} has no good copy", ptr.fast)); }
+                else { report.stale += 1; }
             }
             if ptr.slow != 0 {
                 extents.push((ptr.slow, ptr.length));
-                match pool.inspect(kind, ptr, Role::Slow)? {
-                    Some(_) => { good = true; }
-                    None => { report.faults.push(format!("slow block at {} is damaged{}", ptr.slow, if good { "; the fast copy is good" } else { "" })); }
-                }
+                if pool.inspect(kind, ptr, Role::Slow)? { good = true; }
+                else { report.faults.push(format!("slow block at {} is damaged{}", ptr.slow, if good { "; the fast copy is good" } else { "" })); }
             }
             Ok(good)
         })?;
@@ -524,6 +522,7 @@ fn get_in(tree: &mut Slot, pool: &mut Pool, path: &str, output: &mut File) -> Re
             let ptr = match &item.ptr { Some(ptr) => *ptr, None => return damaged(format!("{} has an empty block", path)) };
             let block = pool.fetch(Kind::Data, &ptr)?;
             written += send(output, block.bytes())?;
+            pool.reuse(block.release());
         }
     }
     if written != inode.size { return damaged(format!("{} is {} bytes, not {}", path, written, inode.size)); }
