@@ -1,0 +1,7 @@
+ok     stale
+ok     trailer
+ok     full
+ok     reads
+ok     eio
+ok     record
+regress: 6/6 run, 0 failed, complete
