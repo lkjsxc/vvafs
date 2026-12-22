@@ -1,5 +1,0 @@
-struct Slot { node: Option<Box<Node>> }
-struct Entry { slot: Slot }
-struct Node { entries: Vec<Entry> }
-impl Node { fn size(&self) -> usize { let mut n = 0usize; for entry in &self.entries { n += entry.slot.node.is_some() as usize; } n } }
-fn main(mut out: Stdout) { let v = Node { entries: vec![Entry { slot: Slot { node: None } }] }; out.write(format!("{}\n", v.size()).as_bytes()); }

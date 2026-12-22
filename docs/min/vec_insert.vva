@@ -1,1 +1,0 @@
-fn main(mut out: Stdout) { let mut v = vec![1u8, 3u8]; v.insert(1usize, 2u8); out.write(format!("{:?}\n", v).as_bytes()); }

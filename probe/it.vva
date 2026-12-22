@@ -1,3 +1,0 @@
-struct E { k: Vec<u8> }
-fn a(v: &Vec<E>) -> usize { let mut n = 0usize; for e in v { for b in &e.k { n += *b as usize; } } n }
-fn main(mut out: Stdout) { let v = vec![E { k: vec![1u8] }]; out.write(format!("{}\n", a(&v)).as_bytes()); }

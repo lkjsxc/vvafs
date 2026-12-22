@@ -1,1 +1,0 @@
-mod c { pub linear struct D { w: Box<usize> } impl D { pub fn new() -> D { D { w: Box::new(0usize) } } pub fn end(self) -> usize { let w = self.w; *w }  } } use c::D; fn op(d: &mut D) -> usize { 1usize } fn main(mut out: Stdout) { let mut d = D::new(); op(&mut d); let n = d.end(); out.write(format!("{}\n", n).as_bytes()); }

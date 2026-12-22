@@ -1,0 +1,22 @@
+//! Why an operation did not happen.
+use std::fmt;
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Fault {
+    Io { what: String, errno: i64 },
+    /// The device returned bytes that do not match their name, and no other copy did.
+    Damaged(String),
+    Refused(String),
+    Full,
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Fault::Io { what, errno } => write!(f, "{}: {}", what, std::io::errno_name(*errno)),
+            Fault::Damaged(what) => write!(f, "damaged: {}", what),
+            Fault::Refused(what) => write!(f, "refused: {}", what),
+            Fault::Full => write!(f, "no space left on the slow device"),
+        }
+    }
+}

@@ -1,0 +1,119 @@
+//! Commit records: one 512-byte sector each, written twice, in a ring of sixteen slots at the
+//! front of each device. A commit is the record; everything it names was synced before it.
+use crate::blake2b::digest;
+use crate::name::Name;
+
+pub const SLOTS: usize = 16;
+pub const SLOT: usize = 4096;
+/// Bytes at the front of each device: two copies of every slot.
+pub const AREA: usize = 131072;
+const SIZE: usize = 512;
+
+/// A block: what it must contain, and where copies were last known to be. `fast` counts bytes
+/// ever written to the ring, `slow` is a device offset; zero means none.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Ptr { pub name: Name, pub length: usize, pub fast: usize, pub slow: usize }
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Role { Fast, Slow }
+
+#[derive(Copy, Clone)]
+pub struct Record {
+    pub role: Role,
+    pub pool: [u8; 16],
+    pub seed: [u8; 32],
+    pub epoch: usize,
+    /// The newest epoch whose whole tree is on the slow device.
+    pub settled: usize,
+    pub fast_size: usize,
+    pub slow_size: usize,
+    /// Ring positions: next byte to write, and the oldest byte that has no slow copy.
+    pub head: usize,
+    pub tail: usize,
+    /// Slow space below this has been handed out at some time.
+    pub slow_end: usize,
+    pub root: Ptr,
+}
+
+pub fn put_word(out: &mut [u8], at: usize, value: usize) {
+    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+pub fn word(bytes: &[u8], at: usize) -> usize {
+    let mut value = 0usize;
+    for i in 0..8usize { value = value | ((bytes[at + i] as usize) << (i * 8usize)); }
+    value
+}
+
+pub fn name_at(bytes: &[u8], at: usize) -> Name {
+    let mut name = [0u8; 32];
+    name[..].copy_from_slice(&bytes[at..at + 32]);
+    Name { bytes: name }
+}
+
+impl Record {
+    #[authority()]
+    pub fn encode(&self) -> [u8; 512] {
+        let mut out = [0u8; 512];
+        out[..8].copy_from_slice(b"VVAFS 1\n");
+        out[8] = match self.role { Role::Fast => 1u8, Role::Slow => 2u8 };
+        out[16..32].copy_from_slice(&self.pool);
+        out[32..64].copy_from_slice(&self.seed);
+        let words = [
+            self.epoch, self.settled, self.fast_size, self.slow_size, self.head, self.tail, self.slow_end,
+            self.root.length, self.root.fast, self.root.slow,
+        ];
+        for i in 0..words.len() { put_word(&mut out, 64 + i * 8, words[i]); }
+        out[144..176].copy_from_slice(&self.root.name.bytes);
+        let seal = digest(&out[..480]);
+        out[480..].copy_from_slice(&seal);
+        out
+    }
+
+    #[authority()]
+    pub fn decode(bytes: &[u8], role: Role) -> Option<Record> {
+        if bytes.len() != SIZE || &bytes[..8] != b"VVAFS 1\n" { return None; }
+        if digest(&bytes[..480])[..] != bytes[480..] { return None; }
+        if bytes[8] != (match role { Role::Fast => 1u8, Role::Slow => 2u8 }) { return None; }
+        let mut pool = [0u8; 16];
+        pool[..].copy_from_slice(&bytes[16..32]);
+        let mut seed = [0u8; 32];
+        seed[..].copy_from_slice(&bytes[32..64]);
+        let field = |i: usize| word(bytes, 64 + i * 8);
+        Some(Record {
+            role, pool, seed,
+            epoch: field(0), settled: field(1), fast_size: field(2), slow_size: field(3),
+            head: field(4), tail: field(5), slow_end: field(6),
+            root: Ptr { name: name_at(bytes, 144), length: field(7), fast: field(8), slow: field(9) },
+        })
+    }
+}
+
+/// What the record area says, read as one piece.
+pub struct Found {
+    pub newest: Option<Record>,
+    /// Copies that are neither blank nor valid.
+    pub bad: usize,
+    /// Both copies of the slot after the newest record are bad. A crash can leave that, and so
+    /// can losing both copies of a newer commit, so it is always reported.
+    pub torn_next: bool,
+}
+
+#[authority()]
+pub fn newest(area: &[u8], role: Role) -> Found {
+    let mut best: Option<Record> = None;
+    let mut bad = 0usize;
+    let mut state = [0u8; 32];
+    for i in 0..SLOTS * 2 {
+        let bytes = &area[i * SLOT..i * SLOT + SIZE];
+        match Record::decode(bytes, role) {
+            Some(record) => {
+                let better = match &best { Some(old) => record.epoch > old.epoch, None => true };
+                if record.epoch % SLOTS == i % SLOTS && better { best = Some(record); }
+            }
+            None => if bytes.iter().any(|b| *b != 0u8) { bad += 1; state[i] = 1u8; },
+        }
+    }
+    let next = match &best { Some(record) => (record.epoch + 1) % SLOTS, None => 0usize };
+    Found { newest: best, bad, torn_next: state[next] == 1u8 && state[next + SLOTS] == 1u8 }
+}

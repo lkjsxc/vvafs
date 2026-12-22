@@ -1,0 +1,288 @@
+//! A copy-on-write B-tree. A node's name covers its keys, values and children's names; where the
+//! children are stored is a sealed trailer outside the name, so moving blocks never renames a tree.
+use crate::blake2b::digest;
+use crate::fault::Fault;
+use crate::name::{Block, Kind, Name};
+use crate::pool::Pool;
+use crate::record::{Ptr, name_at, put_word, word};
+
+/// Nodes split before their stored form passes this size.
+const LIMIT: usize = 16384;
+const HEADER: usize = 8;
+
+/// A subtree: on a device (`ptr`), loaded unchanged (both), or changed since the last flush (`node`).
+pub struct Slot { pub ptr: Option<Ptr>, pub node: Option<Box<Node>> }
+
+pub struct Entry {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    /// A child node in an inner node, a data block in a leaf, or neither.
+    pub slot: Slot,
+}
+
+pub struct Node { level: usize, entries: Vec<Entry> }
+
+/// One leaf entry handed out by lookups and scans.
+#[derive(Clone)]
+pub struct Item { pub key: Vec<u8>, pub value: Vec<u8>, pub ptr: Option<Ptr> }
+
+impl Slot {
+    pub fn none() -> Slot { Slot { ptr: None, node: None } }
+    pub fn at(ptr: Ptr) -> Slot { Slot { ptr: Some(ptr), node: None } }
+    pub fn empty_tree() -> Slot { Slot { ptr: None, node: Some(Box::new(Node { level: 0, entries: Vec::new() })) } }
+}
+
+fn damaged<T>(what: &str) -> Result<T, Fault> { Err(Fault::Damaged(what.to_string())) }
+
+#[authority()]
+fn stored_size(entry: &Entry) -> usize {
+    6 + entry.key.len() + entry.value.len() + if entry.slot.ptr.is_some() || entry.slot.node.is_some() { 52 } else { 0 }
+}
+
+impl Node {
+    fn size(&self) -> usize {
+        let mut total = HEADER + 8;
+        for i in 0..self.entries.len() { total += stored_size(&self.entries[i]); }
+        total
+    }
+
+    /// The stored bytes and how many of them the name covers.
+    #[authority()]
+    fn encode(&self) -> (Vec<u8>, usize) {
+        let mut out: Vec<u8> = Vec::new();
+        let mut places: Vec<u8> = Vec::new();
+        places.push(1u8);
+        for byte in &places { out.push(*byte); }   // `places.iter()` compiles
+        (out, 1usize)
+    }
+
+    /// Only verified contents are decoded, and the trailer must match its own seal.
+    #[authority()]
+    fn decode(block: &Block) -> Result<Node, Fault> {
+        let bytes = block.bytes();
+        let named = bytes[0] as usize | ((bytes[1] as usize) << 8) | ((bytes[2] as usize) << 16);
+        let count = bytes[4] as usize | ((bytes[5] as usize) << 8);
+        let level = bytes[3] as usize;
+        if bytes.len() < named + 8 { return damaged("a node is cut short"); }
+        if digest(&bytes[named..bytes.len() - 8])[..8] != bytes[bytes.len() - 8..] { return damaged("a node's location trailer"); }
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut at = HEADER;
+        let mut place = named;
+        for _ in 0..count {
+            let key_length = bytes[at] as usize | ((bytes[at + 1] as usize) << 8);
+            let value_length = bytes[at + 2] as usize | ((bytes[at + 3] as usize) << 8);
+            let pointed = bytes[at + 4] == 1u8;
+            at += 6;
+            let key = bytes[at..at + key_length].to_vec();
+            at += key_length;
+            let value = bytes[at..at + value_length].to_vec();
+            at += value_length;
+            let mut slot = Slot::none();
+            if pointed {
+                let name = name_at(bytes, at);
+                let length = bytes[at + 32] as usize | ((bytes[at + 33] as usize) << 8) | ((bytes[at + 34] as usize) << 16);
+                slot.ptr = Some(Ptr { name, length, fast: word(bytes, place), slow: word(bytes, place + 8) });
+                at += 36;
+                place += 16;
+            }
+            entries.push(Entry { key, value, slot });
+        }
+        Ok(Node { level, entries })
+    }
+
+    /// The child whose range holds `key`: the last entry not after it, or the first.
+    fn child_for(&self, key: &[u8]) -> usize {
+        let at = self.after(key);
+        if at == 0 { 0 } else { at - 1 }
+    }
+
+    /// How many entries have keys not after `key`.
+    fn after(&self, key: &[u8]) -> usize {
+        let mut low = 0usize;
+        let mut high = self.entries.len();
+        while low < high {
+            let middle = (low + high) / 2;
+            if compare(&self.entries[middle].key, key) <= 0 { low = middle + 1; } else { high = middle; }
+        }
+        low
+    }
+
+    fn insert_at(&mut self, at: usize, entry: Entry) {
+        let mut rest: Vec<Entry> = Vec::new();
+        while self.entries.len() > at { rest.push(self.entries.pop().unwrap()); }
+        self.entries.push(entry);
+        while let Some(entry) = rest.pop() { self.entries.push(entry); }
+    }
+
+    fn split(&mut self) -> Node {
+        let half = self.size() / 2;
+        let mut rest: Vec<Entry> = Vec::new();
+        let mut moved = 0usize;
+        while moved < half && self.entries.len() > 1 {
+            let entry = self.entries.pop().unwrap();
+            moved += stored_size(&entry);
+            rest.push(entry);
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        while let Some(entry) = rest.pop() { entries.push(entry); }
+        Node { level: self.level, entries }
+    }
+}
+
+#[authority()]
+fn compare(a: &[u8], b: &[u8]) -> i32 {
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; }
+        i += 1;
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// Load the node if it is only on a device, and return it.
+fn load<'a>(slot: &'a mut Slot, pool: &mut Pool) -> Result<&'a mut Node, Fault> {
+    if slot.node.is_none() {
+        let ptr = match &slot.ptr { Some(ptr) => *ptr, None => return Err(Fault::Damaged("a tree has no root".to_string())) };
+        let block = pool.fetch(Kind::Node, &ptr)?;
+        slot.node = Some(Box::new(Node::decode(&block)?));
+    }
+    match &mut slot.node { Some(node) => Ok(&mut **node), None => Err(Fault::Damaged("a node did not load".to_string())) }
+}
+
+pub fn find(slot: &mut Slot, pool: &mut Pool, key: &[u8]) -> Result<Option<Item>, Fault> {
+    let node = load(slot, pool)?;
+    if node.level > 0 {
+        let at = node.child_for(key);
+        return find(&mut node.entries[at].slot, pool, key);
+    }
+    let at = node.after(key);
+    if at == 0 || &node.entries[at - 1].key[..] != key { return Ok(None); }
+    let entry = &node.entries[at - 1];
+    Ok(Some(Item { key: entry.key.clone(), value: entry.value.clone(), ptr: entry.slot.ptr }))
+}
+
+/// Every entry whose key starts with `prefix`, in order.
+pub fn scan(slot: &mut Slot, pool: &mut Pool, prefix: &[u8], out: &mut Vec<Item>) -> Result<(), Fault> {
+    let node = load(slot, pool)?;
+    let mut at = node.child_for(prefix);
+    while at < node.entries.len() {
+        let key = &node.entries[at].key;
+        if compare(key, prefix) > 0 && !key.starts_with(prefix) { break; }
+        if node.level > 0 {
+            scan(&mut node.entries[at].slot, pool, prefix, out)?;
+        } else if node.entries[at].key.starts_with(prefix) {
+            let entry = &node.entries[at];
+            out.push(Item { key: entry.key.clone(), value: entry.value.clone(), ptr: entry.slot.ptr });
+        }
+        at += 1;
+    }
+    Ok(())
+}
+
+fn insert_below(slot: &mut Slot, pool: &mut Pool, item: Item) -> Result<Option<Node>, Fault> {
+    let node = load(slot, pool)?;
+    if node.level > 0 {
+        let at = node.child_for(&item.key);
+        if compare(&item.key, &node.entries[at].key) < 0 { node.entries[at].key = item.key.clone(); }
+        if let Some(right) = insert_below(&mut node.entries[at].slot, pool, item)? {
+            let key = right.entries[0].key.clone();
+            node.insert_at(at + 1, Entry { key, value: Vec::new(), slot: Slot { ptr: None, node: Some(Box::new(right)) } });
+        }
+    } else {
+        let at = node.after(&item.key);
+        let entry = Entry { key: item.key, value: item.value, slot: Slot { ptr: item.ptr, node: None } };
+        if at > 0 && node.entries[at - 1].key == entry.key { node.entries[at - 1] = entry; } else { node.insert_at(at, entry); }
+    }
+    let right = if node.size() > LIMIT { Some(node.split()) } else { None };
+    slot.ptr = None;
+    Ok(right)
+}
+
+/// Add or replace one entry.
+pub fn insert(slot: &mut Slot, pool: &mut Pool, item: Item) -> Result<(), Fault> {
+    if let Some(right) = insert_below(slot, pool, item)? {
+        let left = match slot.node.take() { Some(node) => node, None => return damaged("a split lost its node") };
+        let level = left.level + 1;
+        let mut entries: Vec<Entry> = Vec::new();
+        entries.push(Entry { key: left.entries[0].key.clone(), value: Vec::new(), slot: Slot { ptr: None, node: Some(left) } });
+        entries.push(Entry { key: right.entries[0].key.clone(), value: Vec::new(), slot: Slot { ptr: None, node: Some(Box::new(right)) } });
+        slot.node = Some(Box::new(Node { level, entries }));
+    }
+    Ok(())
+}
+
+/// Remove one entry. Nodes disappear when empty and are not merged before that.
+pub fn remove(slot: &mut Slot, pool: &mut Pool, key: &[u8]) -> Result<bool, Fault> {
+    let node = load(slot, pool)?;
+    let removed = if node.level > 0 {
+        let at = node.child_for(key);
+        let removed = remove(&mut node.entries[at].slot, pool, key)?;
+        if removed && node.entries.len() > 1 {
+            let empty = match &node.entries[at].slot.node { Some(child) => child.entries.is_empty(), None => false };
+            if empty { node.entries.remove(at); }
+        }
+        removed
+    } else {
+        let at = node.after(key);
+        if at > 0 && &node.entries[at - 1].key[..] == key { node.entries.remove(at - 1); true } else { false }
+    };
+    if removed { slot.ptr = None; }
+    Ok(removed)
+}
+
+/// Write every changed node to the fast device, children first.
+pub fn flush(slot: &mut Slot, pool: &mut Pool) -> Result<Ptr, Fault> {
+    if let Some(ptr) = &slot.ptr { return Ok(*ptr); }
+    let node = load(slot, pool)?;
+    if node.level > 0 {
+        for i in 0..node.entries.len() { flush(&mut node.entries[i].slot, pool)?; }
+    }
+    let (bytes, named) = node.encode();
+    let ptr = pool.put_node(&bytes, named)?;
+    slot.ptr = Some(ptr);
+    Ok(ptr)
+}
+
+/// Copy everything without a slow copy to the slow device. Names do not change. A subtree
+/// that has a slow copy is complete there, because children are always copied first.
+pub fn settle(slot: &mut Slot, pool: &mut Pool) -> Result<Ptr, Fault> {
+    let before = match &slot.ptr { Some(ptr) => *ptr, None => return damaged("settling an unflushed tree") };
+    if before.slow != 0 { return Ok(before); }
+    let loaded = slot.node.is_some();
+    let node = load(slot, pool)?;
+    for i in 0..node.entries.len() {
+        if node.level > 0 {
+            settle(&mut node.entries[i].slot, pool)?;
+        } else {
+            let old = match &node.entries[i].slot.ptr { Some(ptr) => *ptr, None => continue };
+            if is_tree(&node.entries[i]) { settle(&mut node.entries[i].slot, pool)?; }
+            else { node.entries[i].slot.ptr = Some(pool.settle_data(&old)?); }
+        }
+    }
+    let (bytes, named) = node.encode();
+    let ptr = pool.settle_node(&bytes, named)?;
+    if ptr.name != before.name { return damaged("settling changed a tree's name"); }
+    slot.ptr = Some(ptr);
+    if !loaded { slot.node = None; }
+    Ok(ptr)
+}
+
+/// Leaf entries of the root tree point at whole trees; their keys start with 'h' or 's' and are
+/// marked by a value of `TREE` bytes, which no file entry has beside a pointer.
+pub const TREE: usize = 24;
+fn is_tree(entry: &Entry) -> bool { entry.value.len() == TREE }
+
+/// Report every block reachable from a tree: the node itself, then what it holds.
+pub fn walk<F: FnMut(&mut Pool, Kind, &Ptr) -> Result<bool, Fault>>(slot: &mut Slot, pool: &mut Pool, visit: &mut F) -> Result<(), Fault> {
+    let ptr = match &slot.ptr { Some(ptr) => *ptr, None => return damaged("walking an unflushed tree") };
+    if !visit(pool, Kind::Node, &ptr)? { return Ok(()); }
+    let loaded = slot.node.is_some();
+    let node = load(slot, pool)?;
+    for i in 0..node.entries.len() {
+        let held = match &node.entries[i].slot.ptr { Some(ptr) => *ptr, None => continue };
+        if node.level > 0 || is_tree(&node.entries[i]) { walk(&mut node.entries[i].slot, pool, visit)?; }
+        else { visit(pool, Kind::Data, &held)?; }
+    }
+    if !loaded { slot.node = None; }
+    Ok(())
+}
