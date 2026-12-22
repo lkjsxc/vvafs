@@ -25,7 +25,7 @@ S = [
  ('settle without a slow record', 'fs.vva', 'let below = self.pool.flush_slow(root)?;\n        self.pool.publish(below)?;', '', 'crash'),
  ('slow record before the slow sync', 'pool.vva', 'self.poisoned = true;\n        io("sync slow", self.slow.sync())?;', 'self.poisoned = true;', 'crash'),
  ('ignore the slow record\'s space', 'pool.vva', 'if below.slow_end > record.slow_end { record.slow_end = below.slow_end; }', '', 'crash'),
- ('sweep forgets snapshots', 'fs.vva', 'let mut top = Slot::at(*root);\n            tree::walk', 'let mut top = Slot { ptr: self.tree.ptr, node: None };\n            tree::walk', 'crash'),
+ ('sweep forgets snapshots', 'fs.vva', 'for root in &roots {\n            let mut top = Slot::at(*root);', 'for root in &roots {\n            let mut top = Slot { ptr: self.tree.ptr, node: None };', 'crash'),
  ('sweep forgets the settled tree', 'fs.vva', 'if self.pool.settled_root() != self.pool.root() { roots.push(self.pool.settled_root()); }', '', None),
  ('verification always passes', 'name.vva', '&& key.name(kind, &buffer[..named]) == *name {', '&& (key.name(kind, &buffer[..named]) == *name || true) {', 'flip'),
  ('accept an old slow image', 'pool.vva', 'if below.epoch < record.settled {', 'if below.epoch < record.settled && false {', 'mix'),
