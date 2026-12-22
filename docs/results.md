@@ -40,6 +40,10 @@ also slipped past the test that claimed them. The tests were corrected; the file
 
 One more bug, a sweep that forgets the settled tree, is not run: every sweep follows a settle, so no command can reach it today.
 
+Two of the crash-test bugs (settle without a slow record, data one page off) already fail the ordinary workload, before any
+crash is simulated. The read-path bug was rerun alone after its seeded code was corrected: at first the compiler had refused a
+type slip in it, not the write.
+
 What this says about the ideas:
 
 - The compiler stops the mistakes the types were designed for, before any test runs. I did not measure how many of those
