@@ -14,21 +14,26 @@ where blocks go runs with full power over them, so a bug in a cache heuristic ca
 
 ## Idea 1: placement is not trusted
 
-A block's **name** is a digest of its contents. Its **places**, one per device, are hints stored beside the name and
-outside every digest. Three things follow.
+A block's **name** is a digest of its contents. Its **places**, one per device, are stored beside the name and outside it.
+A parent keeps a second, small digest of its child's places, the **seal**. Three things follow.
 
 - A block can move, be cached or lose a copy without renaming its parents. The settled copy of a tree on the HDD has the
   same root name as the tree in the ring, and the program checks that.
 - Contents exist in the program only as `Block`, a sealed type whose one constructor compares the digest. The decoder and
   the file reader take a `Block`. Unverified bytes do not have the right type.
 - Policy (`src/place.vva`) consists of functions declared `#[authority()]`: the checker proves that they and everything
-  they call perform no host operation. Their answers can waste time and space. They cannot change what a read returns.
+  they call perform no host operation. Their answers can waste time and space, or make the pool refuse work. They cannot change what a read returns.
 
 Memory safety is not the claim, since bcachefs has most of that now. The second point is also possible in Rust, with a
 private constructor. The third is not: nothing in a Rust signature stops a heuristic from writing to a disk.
 
+The seal is there because the first version was wrong. It called places mere hints, and for reading they are. But a settle
+skips what already has a place on the HDD, and a sweep frees what no place mentions. An old cached copy of a node, with
+the right name and outdated places, made a settle publish a broken tree. An independent review found it; my tests had not.
+Where the *cache* holds a copy is still only a guess.
+
 So the cache needs no protocol. Cached copies are written without sync, order or journal, and the saved cache map has no
-checksum. A torn, stale or invented entry costs one extra read. In C this is a convention that every future change must
+checksum. A torn, stale or invented entry costs an extra read. In C this is a convention that every future change must
 respect; here a change that lets policy touch a disk, or uses unverified bytes, does not compile.
 
 **What would prove it wrong.** (a) Hashing costs more than the slow disk delivers, about 200 MB/s. (b) A plausible policy
@@ -64,6 +69,11 @@ settled commit is always old. (b) A crash point exists where neither device open
 - A settle runs when half of the ring is unsettled.
 - A commit is: blocks, sync, record twice, sync. Two copies under one sync let a single damaged sector never roll the
   pool back. A crash can damage both, and so can two bad sectors; the tool then opens the previous commit **and says so**.
+- No commit may leave more in the ring than the HDD surely has room for, counting fragmentation. Growing work also leaves
+  a reserve of 1/64 of the HDD (at least 512 KiB), deleting files half of it, and removing snapshots may use it all. So a
+  full pool can always be emptied.
+- After a failed sync nothing more is written until the pool is reopened, because the medium may hold a record that the
+  program believes it never wrote.
 - After a killed process, the newest record may exist only in the host's cache. It is synced again before anything the
   previous commit needs is overwritten.
 
