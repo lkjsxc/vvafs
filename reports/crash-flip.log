@@ -1,7 +1,7 @@
-workload: 18 commits during a settle, 14 settles; fast-hits 311 slow-hits 94 stale 0 admitted 78 renewed 14 commits 89 settles 14 steps 11 sweeps 2 pauses 4
+workload: 18 commits during a settle, 14 settles; fast-hits 308 slow-hits 118 stale 0 admitted 78 renewed 14 commits 89 settles 14 steps 11 sweeps 3 pauses 10
 trace: 1742 events, 1522 writes, 220 syncs, 75 commits, last 91
-flip one bit per used sector: 14692/14692 cases, 0 violations, complete {'intact': 7662, 'refused whole': 1, 'refused some files': 7029}
+flip one bit per used sector: 14893/14893 cases, 0 violations, complete {'intact': 7866, 'refused whole': 1, 'refused some files': 7026}
 flip every byte of both newest records: 1024/1024 cases, 0 violations, complete {'intact': 1024, 'refused whole': 0, 'refused some files': 0}
-flip 2-200 bits at once: 400/400 cases, 0 violations, complete {'intact': 3, 'refused whole': 5, 'refused some files': 392}
+flip 2-200 bits at once: 400/400 cases, 0 violations, complete {'intact': 2, 'refused whole': 4, 'refused some files': 394}
 flip one bit of a settled SSD: 3330/3330 cases, 0 violations, complete {'intact': 3330, 'refused whole': 0, 'refused some files': 0}
 PASS

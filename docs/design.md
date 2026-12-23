@@ -79,7 +79,7 @@ aged one. (b) None was found among the simulated crashes.
   to a part worth a sync, unless five eighths of the ring is unsettled.
 - A commit is: blocks, sync, record twice, sync. Two copies under one sync let a single damaged sector never roll the
   pool back. A crash can damage both, and so can two bad sectors; the tool then opens the previous commit **and says so**.
-- A sweep walks the settled tree a few nodes at a time, level by level in disk order, between commits. It begins when three quarters of
+- A sweep walks the settled tree a few nodes at a time, level by level in disk order, between commits. It begins when half of
   the space that the last one found is used. What was handed out since it began counts as used.
 - No commit may leave more in the ring than the HDD surely has room for, counting fragmentation. Growing work also leaves
   a reserve of 1/64 of the HDD (at least 512 KiB), deleting files half of it, and removing snapshots may use it all. So a
