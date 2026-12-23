@@ -21,7 +21,7 @@ class Pool:
         self.base = base; self.fast, self.slow = base + '/fast', base + '/slow'
         self.blank(self.fast, 2 << 20); self.blank(self.slow, slow)
         room = (512 * 32 + 64 + 4095) // 4096 * 4096
-        self.front = AREA + room; self.ring = ((2 << 20) - self.front) // PAGE * PAGE
+        self.front = AREA + room + ((2 << 20) - AREA - room) // PAGE // 10 * PAGE; self.ring = ((2 << 20) - self.front) // PAGE * PAGE
         self.ok('format')
     def blank(self, path, size):
         with open(path, 'wb') as f: f.truncate(size)

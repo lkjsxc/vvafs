@@ -55,7 +55,7 @@ impl Record {
     #[authority()]
     pub fn encode(&self) -> [u8; 512] {
         let mut out = [0u8; 512];
-        out[..8].copy_from_slice(b"VVAFS 2\n");
+        out[..8].copy_from_slice(b"VVAFS 3\n");
         out[8] = match self.role { Role::Fast => 1u8, Role::Slow => 2u8 };
         out[16..32].copy_from_slice(&self.pool);
         out[32..64].copy_from_slice(&self.seed);
@@ -73,7 +73,7 @@ impl Record {
 
     #[authority()]
     pub fn decode(bytes: &[u8], role: Role) -> Option<Record> {
-        if bytes.len() != SIZE || &bytes[..8] != b"VVAFS 2\n" { return None; }
+        if bytes.len() != SIZE || &bytes[..8] != b"VVAFS 3\n" { return None; }
         if digest(&bytes[..480])[..] != bytes[480..] { return None; }
         if bytes[8] != (match role { Role::Fast => 1u8, Role::Slow => 2u8 }) { return None; }
         let mut pool = [0u8; 16];

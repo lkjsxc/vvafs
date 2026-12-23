@@ -20,13 +20,14 @@ class Pool:
         for role, tag in (('fast', 1), ('slow', 2)):
             for i in range(32 if role in self.disk else 0):
                 r = self.disk[role][i * PAGE:i * PAGE + 512]
-                if r[:8] == b'VVAFS 2\n' and r[8] == tag and blake(r[:480]) == r[480:] and word(r, 64) % 16 == i % 16:
+                if r[:8] == b'VVAFS 3\n' and r[8] == tag and blake(r[:480]) == r[480:] and word(r, 64) % 16 == i % 16:
                     if role not in best or word(r, 64) > word(best[role], 64): best[role] = r
         r = best['fast' if fast else 'slow']
         self.epoch, self.settled, fast_size = word(r, 64), word(r, 72), word(r, 80)
         self.root = (r[144:176], word(r, 120), word(r, 128), word(r, 136), word(r, 176))
         room = (fast_size // PAGE * 32 + 64 + PAGE - 1) // PAGE * PAGE
-        self.base = AREA + room
+        self.small = (fast_size - AREA - room) // PAGE // 10 * PAGE
+        self.base = AREA + room + self.small
         self.ring = (fast_size - self.base) // PAGE * PAGE
         stream = b''.join(blake(r[32:64] + struct.pack('<Q', i * 32)) for i in range((65536 + 16) // 32 + 1))
         self.key = struct.unpack(f'{len(stream)}b', stream)

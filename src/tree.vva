@@ -159,10 +159,13 @@ fn compare(a: &[u8], b: &[u8]) -> i32 {
 }
 
 /// Load the node if it is only on a device, and return it.
-fn load<'a>(slot: &'a mut Slot, pool: &mut Pool) -> Result<&'a mut Node, Fault> {
+fn load<'a>(slot: &'a mut Slot, pool: &mut Pool) -> Result<&'a mut Node, Fault> { load_for(slot, pool, true) }
+
+/// `reader` is false for settling and sweeping, which must not make a block look popular.
+fn load_for<'a>(slot: &'a mut Slot, pool: &mut Pool, reader: bool) -> Result<&'a mut Node, Fault> {
     if slot.node.is_none() {
         let ptr = match &slot.ptr { Some(ptr) => *ptr, None => return Err(Fault::Damaged("a tree has no root".to_string())) };
-        let block = pool.fetch(Kind::Node, &ptr)?;
+        let block = if reader { pool.fetch(Kind::Node, &ptr)? } else { pool.look(Kind::Node, &ptr)? };
         slot.node = Some(Box::new(Node::decode(&block)?));
         pool.reuse(block.release());
     }
@@ -263,28 +266,40 @@ pub fn flush(slot: &mut Slot, pool: &mut Pool) -> Result<Ptr, Fault> {
     Ok(ptr)
 }
 
-/// Copy everything without a slow copy to the slow device. Names do not change. A subtree
-/// that has a slow copy is complete there, because children are always copied first.
-pub fn settle(slot: &mut Slot, pool: &mut Pool) -> Result<Ptr, Fault> {
+/// Copy everything without a slow copy to the slow device, until the pool has copied `until` bytes
+/// in this settle. None means that there is more to do; the slot remembers how far it got. Names do
+/// not change. A subtree that has a slow copy is complete there, because children are always copied first.
+pub fn settle(slot: &mut Slot, pool: &mut Pool, until: usize) -> Result<Option<Ptr>, Fault> {
     let before = match &slot.ptr { Some(ptr) => *ptr, None => return damaged("settling an unflushed tree") };
-    if before.slow != 0 { return Ok(before); }
-    let loaded = slot.node.is_some();
-    let node = load(slot, pool)?;
+    if before.slow != 0 { return Ok(Some(before)); }
+    if let Some(there) = pool.moved(&before) { slot.ptr = Some(there); slot.node = None; return Ok(Some(there)); }
+    let node = load_for(slot, pool, false)?;
     for i in 0..node.entries.len() {
-        if node.level > 0 {
-            settle(&mut node.entries[i].slot, pool)?;
-        } else {
-            let old = match &node.entries[i].slot.ptr { Some(ptr) => *ptr, None => continue };
-            if is_tree(&node.entries[i]) { settle(&mut node.entries[i].slot, pool)?; }
-            else { node.entries[i].slot.ptr = Some(pool.settle_data(&old)?); }
-        }
+        let old = match &node.entries[i].slot.ptr { Some(ptr) => *ptr, None => continue };
+        if old.slow != 0 { continue; }
+        if pool.copied() >= until { return Ok(None); }
+        if node.level > 0 || is_tree(&node.entries[i]) {
+            if settle(&mut node.entries[i].slot, pool, until)?.is_none() { return Ok(None); }
+        } else { node.entries[i].slot.ptr = Some(pool.settle_data(&old)?); }
     }
     let (bytes, named) = node.encode();
     let ptr = pool.settle_node(&bytes, named)?;
     if ptr.name != before.name { return damaged("settling changed a tree's name"); }
     slot.ptr = Some(ptr);
-    if !loaded { slot.node = None; }
-    Ok(ptr)
+    slot.node = None;
+    Ok(Some(ptr))
+}
+
+/// What one stored node points at.
+pub fn children(ptr: &Ptr, pool: &mut Pool) -> Result<Vec<(Kind, Ptr)>, Fault> {
+    let mut slot = Slot::at(*ptr);
+    let node = load_for(&mut slot, pool, false)?;
+    let mut out: Vec<(Kind, Ptr)> = Vec::new();
+    for i in 0..node.entries.len() {
+        let held = match &node.entries[i].slot.ptr { Some(ptr) => *ptr, None => continue };
+        out.push((if node.level > 0 || is_tree(&node.entries[i]) { Kind::Node } else { Kind::Data }, held));
+    }
+    Ok(out)
 }
 
 /// Leaf entries of the root tree point at whole trees; their keys start with 'h' or 's' and are

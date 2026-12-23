@@ -32,7 +32,18 @@ impl Change {
     fn close(self) -> usize { let from = self.from; *from }
 }
 
+/// A sweep in progress: nodes of this level still to read, last one first, those of the next, and
+/// the slow space found in use. Whole levels are sorted, so the slow device reads them in passing.
+struct Sweep { todo: Vec<Ptr>, below: Vec<Ptr>, seen: HashMap<usize, bool>, live: Vec<(usize, usize)>, epoch: usize }
+
 pub struct Fs { pub pool: Pool, roots: Slot, tree: Slot, next: usize, changed: bool,
+    /// The committed tree that is being settled, a part after each commit.
+    settling: Option<Slot>,
+    sweeping: Option<Sweep>,
+    /// Slow space that the last sweep left.
+    found: usize,
+    /// `Pool::written` when upkeep last did something about it.
+    seen: usize,
     /// Halves of the slow reserve this change must leave: 2 if it can grow the pool, 1 if it deletes files.
     leave: usize,
 }
@@ -124,7 +135,7 @@ fn resolve(tree: &mut Slot, pool: &mut Pool, path: &str) -> Result<Inode, Fault>
 impl Fs {
     /// The first tree of a new pool: one empty folder.
     pub fn create(pool: Pool, time: usize) -> Result<Fs, Fault> {
-        let mut fs = Fs { pool, roots: Slot::empty_tree(), tree: Slot::empty_tree(), next: TOP + 1, changed: true, leave: 0 };
+        let mut fs = Fs { pool, roots: Slot::empty_tree(), tree: Slot::empty_tree(), next: TOP + 1, changed: true, settling: None, sweeping: None, found: 0, seen: 0, leave: 0 };
         let change = fs.begin();
         match fs.set(key(TOP, 0u8, b""), inode_value(What::Folder, 0, time), None) {
             Ok(_) => { fs.commit(change)?; }
@@ -135,7 +146,8 @@ impl Fs {
     }
 
     pub fn open(pool: Pool) -> Result<Fs, Fault> {
-        let mut fs = Fs { pool, roots: Slot::none(), tree: Slot::none(), next: 0, changed: false, leave: 0 };
+        let half = pool.disks().1.size / 2;
+        let mut fs = Fs { pool, roots: Slot::none(), tree: Slot::none(), next: 0, changed: false, settling: None, sweeping: None, found: half, seen: 0, leave: 0 };
         fs.reload()?;
         Ok(fs)
     }
@@ -179,12 +191,32 @@ impl Fs {
         if !self.changed { return Ok(from); }
         let epoch = match self.write(from) { Ok(epoch) => epoch, Err(fault) => { self.back(); return Err(fault); } };
         // The commit stands whatever happens to the housekeeping after it.
-        if place::settle_due(self.pool.unsettled(), self.pool.ring()) {
-            if let Err(fault) = self.tidy() {
-                self.pool.notes.push(format!("commit {} is safe, but settling after it failed: {}", epoch, fault));
-            }
+        if let Err(fault) = self.upkeep() {
+            self.pool.notes.push(format!("commit {} is safe, but settling after it failed: {}", epoch, fault));
         }
         Ok(epoch)
+    }
+
+    /// A share of the settle and of the sweep, in proportion to what was written since the last one.
+    fn upkeep(&mut self) -> Result<(), Fault> {
+        let ring = self.pool.ring();
+        let written = self.pool.written() - self.seen;
+        if self.settling.is_none() && !place::settle_due(self.pool.unsettled(), ring) && self.sweeping.is_none() {
+            self.seen = self.pool.written();
+            return Ok(());
+        }
+        if written < place::step(ring) { return Ok(()); }
+        self.seen = self.pool.written();
+        if self.settling.is_some() || place::settle_due(self.pool.unsettled(), ring) {
+            match self.settle_part(place::settle_share(written, ring)) {
+                Err(Fault::Full) => { self.sweep()?; self.settle()?; }
+                Err(fault) => return Err(fault),
+                Ok(done) => if done && self.sweeping.is_none() && place::sweep_due(self.pool.slow_room(), self.found) { self.begin_sweep(); },
+            }
+        }
+        let known = match &self.sweeping { Some(sweep) => sweep.todo.len() + sweep.below.len(), None => return Ok(()) };
+        let room = self.pool.slow_room();
+        self.sweep_part(place::sweep_share(written, known, room))
     }
 
     fn write(&mut self, from: usize) -> Result<usize, Fault> {
@@ -218,18 +250,40 @@ impl Fs {
     /// Copy everything committed to the slow device and give it its own record.
     pub fn settle(&mut self) -> Result<(), Fault> {
         if self.changed { return refuse("settle needs a committed tree".to_string()); }
-        if self.pool.root().slow != 0 { return Ok(()); }
-        match self.settle_all() { Ok(_) => self.reload(), Err(fault) => { self.back(); Err(fault) } }
+        while self.pool.root().slow == 0 { self.settle_part(usize::MAX)?; }
+        Ok(())
     }
 
-    fn settle_all(&mut self) -> Result<(), Fault> {
-        self.roots = Slot::at(self.pool.root());
-        let root = tree::settle(&mut self.roots, &mut self.pool)?;
+    /// Copy about `share` bytes more. True if everything committed is settled now.
+    ///
+    /// Commits go on between the parts, so the tree being copied grows old. When it is done, the
+    /// newest one takes its place, and whatever the two share is not copied again. That ends when no
+    /// commit came between: only then do the records change, as if everything had been copied at once.
+    fn settle_part(&mut self, share: usize) -> Result<bool, Fault> {
+        match self.settle_rounds(share) {
+            Ok(done) => Ok(done),
+            Err(fault) => { self.settling = None; self.pool.forget_moves(); self.back(); Err(fault) }
+        }
+    }
+
+    fn settle_rounds(&mut self, share: usize) -> Result<bool, Fault> {
+        let until = self.pool.copied().saturating_add(share);
+        loop {
+            let mut top = match self.settling.take() { Some(top) => top, None => Slot::at(self.pool.root()) };
+            let root = match tree::settle(&mut top, &mut self.pool, until)? {
+                Some(root) => root,
+                None => { self.settling = Some(top); self.pool.end_step()?; return Ok(false); }
+            };
+            if root.name == self.pool.root().name { self.settled(root)?; return Ok(true); }
+        }
+    }
+
+    fn settled(&mut self, root: Ptr) -> Result<(), Fault> {
         let below = self.pool.flush_slow(root)?;
         self.pool.publish(below)?;
         let above = self.pool.flush(root, true)?;
         self.pool.publish(above)?;
-        Ok(())
+        self.reload()
     }
 
     /// Settle, making room first if the slow device is full.
@@ -240,24 +294,42 @@ impl Fs {
         }
     }
 
+    /// Finish what upkeep has begun, before the program ends and forgets it.
+    pub fn rest(&mut self) -> Result<(), Fault> { if self.settling.is_some() { self.tidy() } else { Ok(()) } }
+
     /// Find slow space that neither the current tree nor the settled one uses any more.
     pub fn sweep(&mut self) -> Result<(), Fault> {
         if self.changed { return refuse("sweep needs a committed tree".to_string()); }
-        let mut live: Vec<(usize, usize)> = Vec::new();
-        let mut seen: HashMap<usize, bool> = HashMap::new();
-        let mut roots: Vec<Ptr> = vec![self.pool.root()];
-        if self.pool.settled_root() != self.pool.root() { roots.push(self.pool.settled_root()); }
-        for root in &roots {
-            let mut top = Slot::at(*root);
-            tree::walk(&mut top, &mut self.pool, &mut |_pool, _kind, ptr| {
-                if ptr.slow == 0 { return Ok(true); }
-                if seen.contains_key(&ptr.slow) { return Ok(false); }
-                seen.insert(ptr.slow, true);
-                live.push((ptr.slow, ptr.length));
-                Ok(true)
-            })?;
+        self.begin_sweep();
+        while self.sweeping.is_some() { self.sweep_part(usize::MAX)?; }
+        Ok(())
+    }
+
+    /// The trees seen from here do not change, and whatever later ones add is handed out later.
+    fn begin_sweep(&mut self) {
+        self.settling = None;
+        self.pool.forget_moves();
+        self.pool.begin_sweep();
+        let mut sweep = Sweep { todo: Vec::new(), below: Vec::new(), seen: HashMap::new(), live: Vec::new(), epoch: self.pool.epoch() };
+        sweep.meet(Kind::Node, self.pool.root());
+        if self.pool.settled_root() != self.pool.root() { sweep.meet(Kind::Node, self.pool.settled_root()); }
+        self.sweeping = Some(sweep);
+    }
+
+    fn sweep_part(&mut self, share: usize) -> Result<(), Fault> {
+        let mut sweep = match self.sweeping.take() { Some(sweep) => sweep, None => return Ok(()) };
+        for _ in 0..share {
+            if sweep.todo.is_empty() { sweep.descend(); }
+            let next = match sweep.todo.pop() { Some(ptr) => ptr, None => {
+                self.pool.sweep(sweep.live, sweep.epoch)?;
+                self.found = self.pool.slow_room();
+                return Ok(());
+            } };
+            let held = tree::children(&next, &mut self.pool)?;
+            for (kind, ptr) in held.iter() { sweep.meet(*kind, *ptr); }
         }
-        self.pool.sweep(live)
+        self.sweeping = Some(sweep);
+        Ok(())
     }
 
     /// Settle and sweep before an operation that might not fit. Only between operations, when
@@ -271,7 +343,8 @@ impl Fs {
     pub fn reclaim(&mut self) -> Result<bool, Fault> {
         if self.pool.just_swept() { return Ok(false); }
         self.tidy()?;
-        self.sweep()?;
+        if self.sweeping.is_none() { self.begin_sweep(); }
+        while self.sweeping.is_some() { self.sweep_part(usize::MAX)?; }
         Ok(true)
     }
 
@@ -487,6 +560,29 @@ impl Fs {
             check_tree(&items, &mut report);
         }
         Ok(report)
+    }
+}
+
+impl Sweep {
+    #[authority()]
+    fn meet(&mut self, kind: Kind, ptr: Ptr) {
+        if ptr.slow != 0 {
+            if self.seen.contains_key(&ptr.slow) { return; }
+            self.seen.insert(ptr.slow, true);
+            self.live.push((ptr.slow, ptr.length));
+        }
+        if kind == Kind::Node { self.below.push(ptr); }
+    }
+
+    #[authority()]
+    fn descend(&mut self) {
+        let mut next: Vec<Ptr> = Vec::new();
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        for i in 0..self.below.len() { order.push((usize::MAX - self.below[i].slow, i)); }
+        order.sort();
+        for (_, i) in order.iter() { next.push(self.below[*i]); }
+        self.todo = next;
+        self.below = Vec::new();
     }
 }
 

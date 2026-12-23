@@ -5,8 +5,13 @@ use crate::name::Kind;
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Place { Fast, Slow }
 
+/// The two logs of the fast device. `Main` is the ring; `Small` holds nothing but clean copies.
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub enum Admit { Ignore, Remember, Keep }
+pub enum Log { Small, Main }
+
+/// What becomes of a copy that is about to be overwritten.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Fate { Drop, Remember, Rewrite }
 
 /// Files at least this large go straight to the slow device: they stream there, and
 /// writing them twice would only wear the fast one.
@@ -21,20 +26,44 @@ pub fn choose(kind: Kind, file_size: usize) -> Place {
     }
 }
 
-/// What to do with a block just read from the slow device. `since` is how many bytes the slow
-/// device has served since it last served this one. Data earns fast space by returning before a
-/// ring's worth has gone by, so neither a long scan nor a slow trickle pushes out what is in use.
+/// S3-FIFO: a block read from the slow device enters the small log. One that was there not long
+/// ago, and came back, enters the ring. `gone` is how many bytes the small log has taken since.
 #[authority()]
-pub fn admit(kind: Kind, since: Option<usize>, ring: usize) -> Admit {
-    if kind == Kind::Node { return Admit::Keep; }
-    match since { Some(bytes) => if bytes <= ring { Admit::Keep } else { Admit::Remember }, None => Admit::Remember }
+pub fn admit(gone: Option<usize>, ring: usize) -> Log {
+    match gone { Some(bytes) => if bytes <= ring { Log::Main } else { Log::Small }, None => Log::Small }
 }
 
-/// A fast copy used again when three quarters of the ring has gone by since it was
-/// written is written again at the head instead of being lost.
+/// The rest of S3-FIFO: two reads earn a place in the ring, and each read since the last
+/// rewrite, up to three, earns another turn of it.
 #[authority()]
-pub fn renew(age: usize, ring: usize) -> bool { age > ring / 4 * 3 }
+pub fn evict(log: Log, hits: usize) -> Fate {
+    match log {
+        Log::Small => if hits > 1 { Fate::Rewrite } else { Fate::Remember },
+        Log::Main => if hits > 0 { Fate::Rewrite } else { Fate::Drop },
+    }
+}
 
-/// Copy the unsettled part of the ring to the slow device once it fills half.
+/// Begin to copy the unsettled part of the ring to the slow device once it fills a quarter.
 #[authority()]
-pub fn settle_due(unsettled: usize, ring: usize) -> bool { unsettled > ring / 2 }
+pub fn settle_due(unsettled: usize, ring: usize) -> bool { unsettled > ring / 4 }
+
+/// The least worth a sync of the slow device.
+#[authority()]
+pub fn step(ring: usize) -> usize { if ring / 64 > 8388608 { 8388608 } else { ring / 64 } }
+
+/// How much to settle after `written` new bytes. Twice as much as came in halves the distance in
+/// each round, so a settle that begins at a quarter of the ring ends before half of it is unsettled.
+#[authority()]
+pub fn settle_share(written: usize, ring: usize) -> usize { written * 2 + step(ring) }
+
+/// Look for free slow space once three quarters of what the last sweep left is used.
+#[authority()]
+pub fn sweep_due(room: usize, found: usize) -> bool { room < found / 4 }
+
+/// How many nodes a sweep reads after `written` new bytes: enough to finish the `known` ones
+/// before half of the room is used, and few enough to keep the wait near a second.
+#[authority()]
+pub fn sweep_share(written: usize, known: usize, room: usize) -> usize {
+    let share = 16 + known * (written / 4096) / (room / 8192 + 1);
+    if share > 256 { 256 } else { share }
+}

@@ -306,7 +306,7 @@ def place():
                 t.append(time.time()); count.append(count[-1] + k); size.append(size[-1] + b)
             os.close(s); os.close(c); return t, count, size, count[-1]
         with Watch('place', [fast, slow], drop=True) as w:
-            ring = witness.Pool(fast, slow).ring
+            seen = witness.Pool(fast, slow); ring = seen.ring + seen.small
             arms = [('vvafs', ours), ('LRU', lambda: cached(ring))]
             if seed % 2: arms.reverse()
             if seed == 0: arms.append(('no fast device', lambda: cached(0)))

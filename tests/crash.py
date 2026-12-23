@@ -214,8 +214,8 @@ def crash_chunk(job):
                 held = [h for h in held if h[0] != name]
             else:
                 held.append((name, offset, data))
-                if name == 'fast' and data[:8] == b'VVAFS 2\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
-                if name == 'slow' and data[:8] == b'VVAFS 2\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
+                if name == 'fast' and data[:8] == b'VVAFS 3\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
+                if name == 'slow' and data[:8] == b'VVAFS 3\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
         images = {n: bytearray(b) for n, b in disk.items()}
         for n, o, d in pieces: images[n][o:o + len(d)] = d
         paths = {n: f'{base}/{n}' for n in images}
@@ -375,7 +375,7 @@ def main():
         start, events, models, files, script = record(base)
         START_EPOCH = min(models) - 1
         final = {n: open(f'{base}/{n}', 'rb').read() for n in ('fast', 'slow')}
-        top = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n != 'text' and d[:8] == b'VVAFS 2\n')
+        top = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n != 'text' and d[:8] == b'VVAFS 3\n')
         writes = sum(t == 'W' for t, *_ in events)
         print(f'trace: {len(events)} events, {writes} writes, {sum(t == "S" for t, *_ in events)} syncs, {len(models)} commits, last {top}', flush=True)
         with concurrent.futures.ProcessPoolExecutor(o.jobs) as pool:
@@ -420,7 +420,7 @@ def main():
 
 
 def newest_epoch(image):
-    found = [struct.unpack_from('<Q', image, i * 4096 + 64)[0] for i in range(32) if image[i * 4096:i * 4096 + 8] == b'VVAFS 2\n']
+    found = [struct.unpack_from('<Q', image, i * 4096 + 64)[0] for i in range(32) if image[i * 4096:i * 4096 + 8] == b'VVAFS 3\n']
     return max(found) if found else 0
 
 
@@ -437,7 +437,7 @@ def mix(base, start, events, final, models, top):
         held = [h for h in held if h[0] != name]
         if bytes(disk[name]) != kept[name][-1]: kept[name].append(bytes(disk[name]))
     done, refused, older, bad = 0, 0, 0, []
-    settled = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n == 'slow' and d[:8] == b'VVAFS 2\n')
+    settled = max(struct.unpack_from('<Q', d, 64)[0] for t, n, _, d in events if t == 'W' and n == 'slow' and d[:8] == b'VVAFS 3\n')
     for old, other in (('fast', 'slow'), ('slow', 'fast')):
         for image in kept[old][:-1]:
             paths = {old: base + '/m1', other: base + '/m2'}

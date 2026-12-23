@@ -1,0 +1,167 @@
+//! Which clean copies are where on the fast device, and which of them to give up. Only bookkeeping:
+//! nothing here can reach a disk, and the pool verifies every copy that it finds through this.
+use std::collections::{HashMap, VecDeque};
+use crate::disk::PAGE;
+use crate::place::{Fate, Log};
+use crate::place;
+
+const MAIN: usize = 0;
+const SMALL: usize = 1;
+const GONE: usize = 2;
+/// Positions beyond this are damage in the saved map.
+const FAR: usize = 1usize << 50;
+
+/// A copy that has to be read now, because its place is about to be overwritten.
+#[derive(Copy, Clone)]
+pub struct Saved { pub short: u64, pub at: usize, pub length: usize, pub hits: usize }
+
+pub struct Cache {
+    /// Short name to a position in a log, or for a block that left the small log, to that log's
+    /// head at the time. Positions are whole pages, so the low bits hold the rest: what it is
+    /// (2 bits), reads since it was written (2) and pages less one (4).
+    map: HashMap<u64, usize>,
+    /// Oldest first. An entry counts only while the map agrees with it.
+    main: VecDeque<(usize, u64)>,
+    small: VecDeque<(usize, u64)>,
+    gone: VecDeque<(usize, u64)>,
+    /// The small log: next byte to write, and its size.
+    pub head: usize,
+    pub size: usize,
+    ring: usize,
+    pub changed: bool,
+}
+
+#[authority()]
+fn place_of(value: usize) -> usize { value / PAGE * PAGE }
+#[authority()]
+fn what(value: usize) -> usize { value % 4 }
+#[authority()]
+fn hits(value: usize) -> usize { value / 4 % 4 }
+#[authority()]
+fn length(value: usize) -> usize { (value / 16 % 16 + 1) * PAGE }
+
+#[authority()]
+fn first(queue: &VecDeque<(usize, u64)>) -> Option<(usize, u64)> { match queue.front() { Some(entry) => Some(*entry), None => None } }
+#[authority()]
+fn last(queue: &VecDeque<(usize, u64)>) -> Option<(usize, u64)> { match queue.back() { Some(entry) => Some(*entry), None => None } }
+
+impl Cache {
+    #[authority()]
+    pub fn new(size: usize, ring: usize) -> Cache {
+        Cache { map: HashMap::new(), main: VecDeque::new(), small: VecDeque::new(), gone: VecDeque::new(), head: PAGE, size, ring, changed: false }
+    }
+
+    /// Where a copy may be.
+    #[authority()]
+    pub fn find(&self, short: u64) -> Option<(Log, usize)> {
+        let value = match self.map.get(&short) { Some(value) => *value, None => return None };
+        if what(value) == MAIN { Some((Log::Main, place_of(value))) }
+        else if what(value) == SMALL { Some((Log::Small, place_of(value))) }
+        else { None }
+    }
+
+    #[authority()]
+    pub fn hit(&mut self, short: u64) {
+        if let Some(value) = self.map.get_mut(&short) {
+            if what(*value) != GONE && hits(*value) < 3 { *value += 4; self.changed = true; }
+        }
+    }
+
+    /// Which log a block just read from the slow device belongs in.
+    #[authority()]
+    pub fn admit(&self, short: u64) -> Log {
+        let gone = match self.map.get(&short) {
+            Some(value) => if what(*value) == GONE { Some(self.head.saturating_sub(place_of(*value))) } else { None },
+            None => None,
+        };
+        place::admit(gone, self.ring)
+    }
+
+    /// `length` bytes, at most sixteen pages, were written at `at`.
+    #[authority()]
+    pub fn put(&mut self, log: Log, short: u64, at: usize, length: usize, hits: usize) {
+        let rest = hits * 4 + ((length + PAGE - 1) / PAGE - 1) * 16;
+        match log {
+            Log::Main => { self.map.insert(short, at + MAIN + rest); self.main.push_back((at, short)); }
+            Log::Small => { self.map.insert(short, at + SMALL + rest); self.small.push_back((at, short)); }
+        }
+        self.changed = true;
+    }
+
+    /// The log is about to be written up to `end`. Returns one copy worth saving from under it, or
+    /// None when there are no more.
+    #[authority()]
+    pub fn displace(&mut self, log: Log, end: usize) -> Option<Saved> {
+        loop {
+            let (oldest, size) = match log { Log::Main => (first(&self.main), self.ring), Log::Small => (first(&self.small), self.size) };
+            let (at, short) = match oldest { Some(entry) => entry, None => return None };
+            if at + size >= end { return None; }
+            match log { Log::Main => { self.main.pop_front(); } Log::Small => { self.small.pop_front(); } }
+            let kind = match log { Log::Main => MAIN, Log::Small => SMALL };
+            let value = match self.map.get(&short) { Some(value) => *value, None => continue };
+            if place_of(value) != at || what(value) != kind { continue; }
+            match place::evict(log, hits(value)) {
+                Fate::Drop => { self.map.remove(&short); }
+                Fate::Remember => { self.map.insert(short, self.head + GONE); self.gone.push_back((self.head, short)); self.forget(); }
+                Fate::Rewrite => {
+                    self.map.remove(&short);
+                    let left = match log { Log::Main => hits(value) - 1, Log::Small => 0 };
+                    return Some(Saved { short, at, length: length(value), hits: left });
+                }
+            }
+        }
+    }
+
+    /// Drop memories too old to matter.
+    #[authority()]
+    fn forget(&mut self) {
+        while let Some((at, short)) = first(&self.gone) {
+            if self.head.saturating_sub(at) <= self.ring { return; }
+            self.gone.pop_front();
+            let stale = match self.map.get(&short) { Some(value) => *value == at + GONE, None => false };
+            if stale { self.map.remove(&short); }
+        }
+    }
+
+    /// The ring's head went back to `head`.
+    #[authority()]
+    pub fn rewind(&mut self, head: usize) {
+        while let Some((at, short)) = last(&self.main) {
+            if at < head { return; }
+            self.main.pop_back();
+            let same = match self.map.get(&short) { Some(value) => place_of(*value) == at && what(*value) == MAIN, None => false };
+            if same { self.map.remove(&short); }
+        }
+    }
+
+    /// Everything still worth saving, at most `room` entries.
+    #[authority()]
+    pub fn entries(&self, head: usize, room: usize) -> Vec<(u64, usize)> {
+        let mut out: Vec<(u64, usize)> = Vec::new();
+        for (short, value) in self.map.iter() {
+            if out.len() == room { break; }
+            let at = place_of(*value);
+            let kept = if what(*value) == MAIN { at + self.ring >= head } else if what(*value) == SMALL { at + self.size >= self.head } else { true };
+            if kept { out.push((*short, *value)); }
+        }
+        out
+    }
+
+    /// Take back what `entries` gave. Nothing about it is trusted.
+    #[authority()]
+    pub fn restore(&mut self, saved: Vec<(u64, usize)>, head: usize, small_head: usize) {
+        if small_head % PAGE != 0 || small_head == 0 || small_head > FAR { return; }
+        self.head = small_head;
+        let mut order: Vec<(usize, u64)> = Vec::new();
+        for (short, value) in saved.iter() {
+            let limit = if what(*value) == MAIN { head } else { small_head };
+            if what(*value) <= GONE && place_of(*value) <= limit { order.push((*value, *short)); }
+        }
+        order.sort();
+        for (value, short) in order.iter() {
+            self.map.insert(*short, *value);
+            let entry = (place_of(*value), *short);
+            if what(*value) == MAIN { self.main.push_back(entry); } else if what(*value) == SMALL { self.small.push_back(entry); } else { self.gone.push_back(entry); }
+        }
+    }
+}

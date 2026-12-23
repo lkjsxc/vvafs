@@ -8,6 +8,8 @@ pub enum Fault {
     Damaged(String),
     Refused(String),
     Full,
+    /// The ring has no room for a node until more of it is settled.
+    Crowded,
 }
 
 impl fmt::Display for Fault {
@@ -16,6 +18,7 @@ impl fmt::Display for Fault {
             Fault::Io { what, errno } => write!(f, "{}: {}", what, std::io::errno_name(*errno)),
             Fault::Damaged(what) => write!(f, "damaged: {}", what),
             Fault::Refused(what) => write!(f, "refused: {}", what),
+            Fault::Crowded => write!(f, "refused: the fast device is full of unsettled blocks"),
             Fault::Full => write!(f, "no space left on the slow device"),
         }
     }
