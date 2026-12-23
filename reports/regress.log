@@ -5,5 +5,9 @@ ok     reads
 ok     eio
 ok     record
 ok     nodes
+ok     midway
+ok     hot
+ok     single
+ok     stream
 ok     start
-regress: 8/8 run, 0 failed, complete
+regress: 12/12 run, 0 failed, complete

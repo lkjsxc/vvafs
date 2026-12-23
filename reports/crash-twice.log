@@ -1,0 +1,4 @@
+workload: 18 commits during a settle, 14 settles; fast-hits 311 slow-hits 94 stale 0 admitted 78 renewed 14 commits 89 settles 14 steps 11 sweeps 2 pauses 4
+trace: 1742 events, 1522 writes, 220 syncs, 75 commits, last 91
+twice: 278/278 cases, 0 violations, complete {'images': 48320}
+PASS

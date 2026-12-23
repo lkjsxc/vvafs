@@ -12,18 +12,25 @@ than the last acknowledged one and hold exactly that commit's files.
 
 | Test | Cases | Violations |
 | --- | --- | --- |
-| Power cut after each write and sync; the pool must then accept, settle and sweep more work | 2,196 | 0 |
-| Process killed, a second one works on, then a power cut (30,348 images) | 257 | 0 |
-| Process killed as it enters each write | 271 | 0 |
-| One bit flipped in each used sector | 9,656 | 0: 7,730 intact, 1,926 refused some files |
+| Power cut after each write and sync; the pool must then accept, settle and sweep more work | 14,837 | 0 |
+| Of these, after an event on the HDD: the SSD is lost as well, and `rescue` must give a whole commit no older than the last settled one | 4,256 | 0 |
+| Process killed, a second one works on, then a power cut (48,320 images) | 278 | 0 |
+| Process killed as it enters each write | 1,654 | 0 |
+| One bit flipped in each used sector | 14,692 | 0: 7,662 intact, 7,029 refused some files, 1 refused whole |
 | Each byte of both copies of the newest SSD record, one at a time | 1,024 | 0, all intact |
-| 2 to 200 bits flipped at once | 400 | 0: 21 intact, 376 refused some files, 3 refused whole |
-| One bit flipped in each used sector of the SSD, pool settled | 3,375 | 0, all intact |
-| One image replaced by an older one | 44 | 0: 36 refused, 8 opened as an earlier whole commit |
+| 2 to 200 bits flipped at once | 400 | 0: 3 intact, 392 refused some files, 5 refused whole |
+| One bit flipped in each used sector of the SSD, pool settled | 3,330 | 0, all intact |
+| One image replaced by an older one | 219 | 0: 211 refused, 8 opened as an earlier whole commit |
 
-A violation is wrong data, a lost acknowledged commit, or a refusal where a good copy must exist. `tests/regress.py` adds
-eight sequences: failed reads, writes and syncs, full devices, lost records, and `format` and `rescue` killed at each write.
-`tests/witness.py` reads the images with a separate Python decoder and agrees on all 167 names, and on 168 from the slow image alone.
+A violation is wrong data, a lost acknowledged commit, or a refusal where a good copy must exist. In the recorded workload 18 commits arrive
+while a settle is under way, and 14 cached copies are written again. `tests/regress.py` adds twelve sequences: failed reads, writes
+and syncs, full devices, a full pool with a hot cache, one small commit per process, a settle that fails midway, lost records, and
+`format` and `rescue` killed at each write. `tests/witness.py` reads the images with a separate Python decoder and agrees on all 167 names,
+and on 168 from the slow image alone.
+
+An independent review of the settling in parts found three defects that the tests had missed. A full pool with a hot cache refused every
+deletion; a hot cache made groups that fit look too large; and programs that make one small commit each never settled until the ring was
+full. All three are repaired and have a test that fails without the repair. None lost data or returned wrong data.
 
 An earlier full run failed, and the fault was in the tests. One test let `info` finish an interrupted settle
 outside the recorded trace, so it built images that no power cut could leave and reported 43 violations. Five seeded bugs
@@ -36,13 +43,13 @@ also slipped past the test that claimed them. The tests were corrected; the file
 | Stopped by | Bugs |
 | --- | --- |
 | The compiler (8) | Publish without a flush; flush and forget to publish; publish twice; keep a half-applied group; return unverified bytes; decode a node from raw bytes; let the policy sync a disk; let a read path write |
-| Crash tests (8) | A missing sync before the record, on either device; no sync after it; settle without a slow record; slow record before its sync; ignored slow space; a sweep that forgets snapshots; data one page off |
-| Other tests (10) | One record copy only; verification that always passes; an old slow image; an old fast image; an adopted record not confirmed; ring overwrites unsettled blocks; unsealed locations; too much for the slow device; writing on after a failed sync; cache copies filling a pinned ring |
+| Crash tests (9) | A missing sync before the record, on either device; no sync after it; settle without a slow record; slow record before its sync; ignored slow space; a sweep that forgets snapshots; data one page off; a settle that ends on a tree grown old |
+| Other tests (13) | One record copy only; verification that always passes; an old slow image; an old fast image; an adopted record not confirmed; ring overwrites unsettled blocks; unsealed locations; too much for the slow device; writing on after a failed sync; cache copies filling a pinned ring; a sweep that forgets space handed out meanwhile; a part of a settle whose space is not kept; copies trusted after their space was given back |
 
 One more bug, a sweep that forgets the settled tree, is not run: every sweep follows a settle, so no command can reach it today.
 
-Two of the crash-test bugs (settle without a slow record, data one page off) already fail the ordinary workload, before any
-crash is simulated. The read-path bug was rerun alone after its seeded code was corrected: at first the compiler had refused a
+Four of the crash-test bugs (settle without a slow record, data one page off, the forgotten snapshots, the old tree) already fail the ordinary
+workload, before any crash is simulated. The read-path bug was rerun alone after its seeded code was corrected: at first the compiler had refused a
 type slip in it, not the write.
 
 What this says about the ideas:
@@ -101,22 +108,28 @@ commit never fell much more than half a ring behind, but only because **writers 
 **What happens when the fast image fills?** One group of 6.4 GB, one and a half times the ring, was accepted whole at 97 MB/s. The part
 that did not fit went straight to the HDD.
 
-**Does the placement policy beat LRU? No.** 80,000 skewed reads and one full scan over 16,000 small files spread across 80 GiB, a ring of about
-a fifth of their size, three seeds:
+**Does the placement policy beat LRU?** It does now, inside vvafs. 80,000 skewed reads and one full scan over 16,000 small files spread
+across 80 GiB, a fast image of about a fifth of their size, three seeds. The first policy lost to LRU in time and is gone. S3-FIFO replaced it:
 
 | | Slow reads | HDD busy | Time |
 | --- | --- | --- | --- |
-| No fast device (one seed) | 96,000 | 311 s | 341 s |
-| A real LRU cache of the same size | 42,704 to 42,900 | 155 to 156 s | 167 to 170 s |
-| vvafs | 41,237 to 41,329 | 160 to 162 s | 186 to 203 s |
+| No fast device (one seed) | 96,000 | 399 s | 414 s |
+| vvafs with LRU in its ring | 44,619 to 44,794 | 230 to 268 s | 272 to 306 s |
+| vvafs with the first policy | 41,244 to 41,329 | 219 to 230 s | 254 to 263 s |
+| **vvafs with S3-FIFO** | 40,116 to 40,250 | 218 to 237 s | 245 to 271 s |
+| A plain LRU cache outside vvafs, same size | 42,704 to 42,900 | 227 to 233 s | 239 to 241 s |
 
-vvafs asked the HDD for 4% fewer blocks and still kept it busy slightly longer, and took 11 to 19% more time. The LRU is a Python
-program that verifies nothing and knows every place in advance, so part of the time is the price of a filesystem. The busy time is not.
+In every seed S3-FIFO made 10% fewer slow reads than LRU in the same program and took 8 to 15% less time. Against the first policy it made 2 to
+3% fewer, and the time does not separate them: less in two seeds, more in one. The plain LRU is a Python program that verifies nothing and knows
+every place in advance. It made 6% more slow reads than vvafs and was still 2 to 11% faster.
+
+This workload only reads. A commit drops the cached copies it overwrites, even hot ones, and nothing here measures what that costs.
+The S3-FIFO arm was built just before three fixes that change what happens during commits only.
 
 **Is the HDD model right?** For one read far from the last, nearly: 7 ms within 1 GiB and 9 to 11 ms across 79 GiB, against 8 ms assumed. Streams
 ran at 133 to 189 MB/s, against 180. For whole workloads, no: it predicted 334 s for vvafs and 779 s without a fast device, about twice the real
 time, because it charges a seek for every read. Many of these reads were neighbours or, probably, already in the drive's own cache: all the small
-files together are only 0.3 GB. The modelled 8% gain over LRU in the section below should be read with that in mind.
+files together are only 0.3 GB. The modelled 11% gain over LRU in the section below should be read with that in mind.
 
 **Checking is slow.** `check` of the aged pool found no fault in 374,232 blocks, and took 75 minutes for 18.4 GB. It reads in tree order,
 about one seek for each block. Reading in disk order would be the repair; it is not written.
@@ -144,16 +157,20 @@ the software, not of a slow disk.
 
 ## Placement
 
-24,000 whole-file reads (449 MB) with Zipf popularity and one full scan, through a 17 MB ring.
+24,000 whole-file reads (449 MB) with Zipf popularity and one full scan, with 16.5 MB for copies on the fast image.
 
 | | Slow reads | From the slow image | Modelled HDD time |
 | --- | --- | --- | --- |
 | No fast device | 24,000 | 449 MB | 194 s |
 | Simulated LRU of the same size | 11,476 | 228 MB | 93 s |
-| vvafs | 10,576 | 210 MB | 86 s |
+| vvafs with the first policy | 10,576 | 210 MB | 86 s |
+| **vvafs with S3-FIFO** | 10,254 | 202 MB | 83 s |
 
-HDD time is a model: 8 ms for each seek and 180 MB/s. This is one synthetic workload with one seed, and an 8% gain over LRU
+HDD time is a model: 8 ms for each seek and 180 MB/s. This is one synthetic workload with one seed, and 11% fewer slow reads than LRU
 on it is not a general result.
+
+S3-FIFO wears the SSD more than the first policy did: 288 MB written for the same reads, not 56 MB, because every block read from the
+HDD is now copied. An LRU cache does the same: at least the 228 MB that it missed.
 
 ## Limits
 

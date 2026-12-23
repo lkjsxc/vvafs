@@ -73,7 +73,10 @@ aged one. (b) None was found among the simulated crashes.
 - The read cache is [S3-FIFO][s3] over two logs. A block read from the HDD enters the small log. If it is read twice there, or
   comes back within about a ring's worth after leaving it, it enters the ring. When the ring's head reaches a clean copy that has been
   read since it was written, the copy is written again at the head; one that has not is overwritten.
-- A settle begins when a quarter of the ring is unsettled and runs in parts, described below.
+  This happens only between commits. A commit overwrites copies without saving any, because a saved one would take
+  room that the commit was promised. An independent review found that: a hot cache could make a full pool refuse every deletion.
+- A settle begins when a quarter of the ring is unsettled and runs in parts, described below. Small commits wait until they add up
+  to a part worth a sync, unless five eighths of the ring is unsettled.
 - A commit is: blocks, sync, record twice, sync. Two copies under one sync let a single damaged sector never roll the
   pool back. A crash can damage both, and so can two bad sectors; the tool then opens the previous commit **and says so**.
 - A sweep walks the settled tree a few nodes at a time, level by level in disk order, between commits. It begins when three quarters of

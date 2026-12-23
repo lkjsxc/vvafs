@@ -55,7 +55,12 @@ def workload(base):
     groups.append((['rm big', 'mkdir l'] + [f'put {p} l/{i}' for i, p in enumerate(leaves)], None))
     for i in range(STREAM):
         p = host(40000 + 9000 * (i % 5))
-        groups.append(([f'put {p} t{i % 4}'], None))
+        groups.append(([f'put {p} t{i % 12}'], None))
+        if i == STREAM // 3:
+            # Read copies in the ring, then read a large file from the slow device until it takes their
+            # place: those read before are written again. A commit never does that, so the stream alone would not.
+            groups.append(('settle',))
+            groups += [(f'get {name} {base}/scratch',) for name in [f'l/{k}' for k in range(20)] + [f't{k}' for k in range(4)] + ['again'] * 3]
         if i == STREAM // 2: groups.append((['snap three', 'rm again'], None))
     return files, groups
 
@@ -120,8 +125,11 @@ def record(base):
     acks = [int(d.split()[1]) for t, n, o, d in events if n == 'text' and d.startswith(b'commit ')]
     assert len(acks) == len(states) - 1, (acks, len(states))
     met = during(events, acks)
-    print(f'workload: {met[0]} commits during a settle, {met[1]} settles; ' + [l for l in open(text).read().splitlines() if 'steps' in l][-1])
-    if not FIRST: assert met[0] >= 10, 'no commit came between two parts of a settle'
+    counts = [l for l in open(text).read().splitlines() if 'steps' in l][-1]
+    print(f'workload: {met[0]} commits during a settle, {met[1]} settles; ' + counts)
+    if not FIRST:
+        assert met[0] >= 10, 'too few commits came between two parts of a settle'
+        assert int(counts.split('renewed ')[1].split()[0]) >= 5, 'too few cached copies were written again'
     return start, events, dict(zip(acks, states[1:])), files, script
 
 

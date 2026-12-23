@@ -1,28 +1,32 @@
 NOT RUN sweep forgets the settled tree: unreachable today: every sweep follows a settle, and the room check keeps a settle from running out of space
-ok      publish a commit nobody flushed: refused (claimed refused) | src/fs.vva:197:23: E_OBLIGATION only the defining module may access must-consume payload Flushed.record
-ok      flush and forget to publish: refused (claimed refused) | src/fs.vva:190:5: E_OBLIGATION cannot drop flushed: live must-consume obligation; move its payload in a discharging operation
-ok      publish one flush twice: refused (claimed refused) | src/fs.vva:198:68: E_MOVE flushed is uninitialized or moved on a reachable path
-ok      keep a failed group half applied: refused (claimed refused) | src/main.vva:78:1: E_OBLIGATION cannot drop change: live must-consume obligation; move its payload in a discharging operation
-ok      return bytes read but not verified: refused (claimed refused) | src/pool.vva:375:18: E_PRIVACY field name::Block::buffer is private
-ok      decode a node from raw bytes: refused (claimed refused) | src/tree.vva:166:35: E_TYPE type mismatch: expected name::Block, found [u8]; help: make the expression and its declared context use the same type
-ok      let the placement policy sync a disk: refused (claimed refused) | src/place.vva:37:1: E_AUTHORITY function place::hurry exceeds declared authority: file_sync; call path: place::hurry -> disk::sync$origin_6469736b3a3a4469736b3a3a73796e63
-ok      let a read path write: refused (claimed refused) | src/disk.vva:35:5: E_AUTHORITY function disk::read$origin_6469736b3a3a4469736b3a3a72656164$f151<$family::implementation:9$origin_6469736b3a3a4469736b=t25;Self=t25;> excee
+ok      flush and forget to publish: refused (claimed refused) | src/fs.vva:223:5: E_OBLIGATION cannot drop flushed: live must-consume obligation; move its payload in a discharging operation
+ok      publish a commit nobody flushed: refused (claimed refused) | src/fs.vva:230:23: E_OBLIGATION only the defining module may access must-consume payload Flushed.record
+ok      publish one flush twice: refused (claimed refused) | src/fs.vva:231:68: E_MOVE flushed is uninitialized or moved on a reachable path
+ok      keep a failed group half applied: refused (claimed refused) | src/main.vva:79:1: E_OBLIGATION cannot drop change: live must-consume obligation; move its payload in a discharging operation
+ok      return bytes read but not verified: refused (claimed refused) | src/pool.vva:470:18: E_PRIVACY field name::Block::buffer is private
+ok      decode a node from raw bytes: refused (claimed refused) | src/tree.vva:169:35: E_TYPE type mismatch: expected name::Block, found [u8]; help: make the expression and its declared context use the same type
+ok      let the placement policy sync a disk: refused (claimed refused) | src/place.vva:49:1: E_AUTHORITY function place::hurry exceeds declared authority: file_sync; call path: place::hurry -> disk::sync$origin_6469736b3a3a4469736b3a3a73796e63
+ok      let a read path write: refused (claimed refused) | src/disk.vva:35:5: E_AUTHORITY function disk::read$origin_6469736b3a3a4469736b3a3a72656164$f197<$family::implementation:11$origin_6469736b3a3a4469736b=t39;Self=t39;> exce
 ok      no sync before the record: crash (claimed crash) | event 5 only-last: refused: vvafs: damaged: block at ring position 24576 has no other copy
-ok      no slow sync before the record: crash (claimed crash) | event 87 drop-one: commit 8: fault: slow block at 905216 is damaged
 ok      no sync after the record: crash (claimed crash) | event 9 none: opened at commit 2, after 3 was acknowledged
-ok      one record copy written: flip (claimed flip) | [('fast', 12288, 0)]: opened silently at commit 18, not 19
+ok      no slow sync before the record: crash (claimed crash) | event 81 drop-one: commit 8: fault: slow block at 1478656 is damaged
+ok      one record copy written: flip (claimed flip) | [('fast', 45056, 0)]: opened silently at commit 90, not 91
+ok      settle without a slow record: crash (claimed crash) | the workload itself: AssertionError: (1, 'vvafs: refused: the slow device has no valid commit record\n')
+ok      slow record before the slow sync: crash (claimed crash) | event 49 random-1: refused: vvafs: damaged: slow block at 229376
 ok      ring overwrites unsettled blocks: regress (claimed regress) | FAILED nodes: (0, 'commit 4\nnote: commit 4 is safe, but settling after it failed: damaged: block at ring position 1433600 has no other copy')
-ok      settle without a slow record: crash (claimed crash) | File "tests/crash.py", line 461, in <module>
-ok      slow record before the slow sync: crash (claimed crash) | event 55 random-1: commit 7: py is good
-ok      ignore the slow record's space: crash (claimed crash) | event 56 random-0: commit 7: checked 10 blocks, 216361 bytes, 5 files, 4 folders, 2 trees; 2 stale cache copies, 0 faults
-ok      sweep forgets snapshots: crash (claimed crash) | event 220 torn-back: commit 16: fault: slow block at 139264 is damaged; the fast copy is good
-ok      verification always passes: flip (claimed flip) | [('fast', 392596, 7)]: WRONG DATA in again
-ok      accept an old slow image: mix (claimed mix) | old slow at commit 2 was not refused at open: commit 19: block at 1495040 is damaged
+ok      sweep forgets snapshots: crash (claimed crash) | the workload itself: AssertionError: (1, 'commit 3\ncommit 4\ncommit 5\ncommit 6\ncommit 8\ncommit 9\ncommit 10\ncommit 12\ncommit 13\ncommit 15\nvvafs: damaged: two bloc
+ok      verification always passes: flip (claimed flip) | [('fast', 154834, 6)]: WRONG DATA in @two/big
+ok      ignore the slow record's space: crash (claimed crash) | event 50 drop-one: commit 7:
+ok      accept an old slow image: mix (claimed mix) | old slow at commit 2 was not refused at open: commit 91: aged; the fast copy is good
+ok      data written one page off: crash (claimed crash) | the workload itself: AssertionError: (1, 'commit 3\ncommit 4\ncommit 5\ncommit 6\ncommit 8\ncommit 9\nvvafs: damaged: slow block at 237568\n')
 ok      accept an old fast image: mix (claimed mix) | old fast at commit 2 was not refused at open: None
-ok      data written one page off: crash (claimed crash) | File "tests/crash.py", line 461, in <module>
 ok      trust a node copy whose locations nobody vouches for: regress (claimed regress) | FAILED trailer: ('check',): fault: slow block at 151553 is damaged
 ok      commit more than the slow device has room for: regress (claimed regress) | FAILED full: ('rm', 'big0'): vvafs: no space left on the slow device
 ok      go on writing after a failed sync: regress (claimed regress) | FAILED eio: ('check',): vvafs: damaged: block at ring position 155648 has no other copy
-ok      let cached copies fill a pinned ring: regress (claimed regress) | FAILED reads: commit 10
-ok      overwrite before confirming an adopted record: twice (claimed twice) | killed at 15, cut at 14.0: refused: vvafs: refused: the fast device is older than the slow one
-mutants: 26/26 run, 0 claims wrong, complete
+ok      end a settle on a tree that has grown old: crash (claimed crash) | the workload itself: AssertionError: (1, 'commit 3\ncommit 4\ncommit 5\ncommit 6\ncommit 8\ncommit 9\ncommit 10\ncommit 12\ncommit 13\ncommit 15\ncommit 17\ncommit 18\nco
+ok      let cached copies fill a pinned ring: regress (claimed regress) | FAILED reads: reading forced a settle: settled 11 unsettled 16384 ring 1753088 slow-used 8519680 slow-room 24903680
+ok      sweep forgets what was handed out meanwhile: regress (claimed regress) | FAILED stream: ed 8744960 slow-room 561152
+ok      forget to keep the space of a part of a settle: regress (claimed regress) | FAILED midway: ('check',): 6 and 2224128 overlap
+ok      overwrite before confirming an adopted record: twice (claimed twice) | killed at 262, cut at 11.0: refused: vvafs: refused: the fast device is older than the slow one
+ok      trust copies whose space a failed part gave back: regress (claimed regress) | FAILED eio: ('check',): fault: slow block at 139264 is damaged; the fast copy is good
+mutants: 30/30 run, 0 claims wrong, complete

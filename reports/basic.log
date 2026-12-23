@@ -17,15 +17,15 @@ commit 11
 vvafs: refused: e does not exist
 checked 87 blocks, 5314462 bytes, 7 files, 4 folders, 2 trees; 0 stale cache copies, 0 faults
 checked 85 blocks, 5314323 bytes, 7 files, 4 folders, 2 trees; 0 stale cache copies, 0 faults
-epoch 12 settled 12 unsettled 0 ring 8187904 slow-used 5332992 slow-room 61644800
-fast-hits 1 slow-hits 0 stale 0 admitted 0 renewed 0 commits 0 settles 0 sweeps 0
-fast reads 4 132577 writes 0 0 syncs 0 seeks 2
+epoch 12 settled 12 unsettled 0 ring 7372800 slow-used 5332992 slow-room 61644800
+fast-hits 1 slow-hits 0 stale 0 admitted 0 renewed 0 commits 0 settles 0 steps 0 sweeps 0 pauses 0
+fast reads 4 132961 writes 0 0 syncs 0 seeks 2
 slow reads 1 131072 writes 0 0 syncs 0 seeks 1
 stored 6 more
 checked 554 blocks, 35360552 bytes, 13 files, 4 folders, 2 trees; 0 stale cache copies, 0 faults
-epoch 92 settled 91 unsettled 1638400 ring 8187904 slow-used 66220032 slow-room 757760
-fast-hits 1 slow-hits 0 stale 0 admitted 0 renewed 0 commits 0 settles 0 sweeps 0
-fast reads 4 132673 writes 0 0 syncs 0 seeks 2
+epoch 92 settled 91 unsettled 1007616 ring 7372800 slow-used 66220032 slow-room 757760
+fast-hits 1 slow-hits 0 stale 0 admitted 0 renewed 0 commits 0 settles 0 steps 0 sweeps 0 pauses 0
+fast reads 4 137025 writes 0 0 syncs 0 seeks 2
 slow reads 1 131072 writes 0 0 syncs 0 seeks 1
 checked 711 blocks, 45367153 bytes, 13 files, 4 folders, 2 trees; 0 stale cache copies, 0 faults
 vvafs: refused: the fast device has no valid commit record
