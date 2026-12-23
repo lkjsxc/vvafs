@@ -68,14 +68,14 @@ def main():
                 got, why = 'escapes', ''
                 env = dict(os.environ, VVAFS=d + '/vvafs')
                 part = expect if expect != 'refused' else 'crash'
-                crash = ['python3', HERE + '/tests/crash.py', part, '--jobs', '2', '--stride', {'mix': '1', 'crash': '3'}.get(part, '7')]
+                crash = ['python3', HERE + '/tests/crash.py', part, '--jobs', '2', '--first', '--stride', {'mix': '1', 'crash': '3'}.get(part, '7')]
                 tests = [(part, {'regress': ['python3', HERE + '/tests/regress.py'], 'full': [HERE + '/tests/full.sh']}.get(part, crash))]
                 found = []
                 for part, command in tests:
                     t = subprocess.run(command, capture_output=True, text=True, env=env)
                     if t.returncode:
                         found.append(part)
-                        if not why: why = next((l.strip() for l in (t.stdout + t.stderr).splitlines() if l.startswith(('  ', 'FAILED'))), (t.stdout + t.stderr).strip()[-120:])[:170]
+                        if not why: why = next((l.strip() for l in t.stdout.splitlines() if l.startswith(('  ', 'FAILED'))), 'the workload itself: ' + (t.stdout + t.stderr).strip().splitlines()[-1])[:170]
                 if found: got = '+'.join(found)
             good = got == expect or (expect in got.split('+'))
             print(f'{"ok     " if good else "WRONG  "} {name}: {got} (claimed {expect}) | {why.replace(HERE + '/', '')}', flush=True)

@@ -5,7 +5,7 @@ and cases that seeded bugs once slipped through.
 stale    a cached copy of a node with older locations must not steer a settle or a sweep
 trailer  a damaged location trailer in the SSD copy of a node costs a read of the HDD copy, no more
 full     whatever fills the slow device, deleting makes room again
-reads    reading files never blocks a later change
+reads    reading files never blocks a later change, nor makes it wait for a settle
 eio      one failed read, write or sync loses no acknowledged file, and nothing is written after a failed sync
 record   the settled commit is still found when the SSD's record of it is lost
 nodes    a group whose nodes do not fit in the ring is refused and harms nothing older
@@ -53,7 +53,7 @@ class Pool:
     def lose_fast(self): self.blank(self.fast, 2 << 20); self.ok('rescue')
 
 def stale(base):
-    p = Pool(base); small = [p.file(f's{i}', 2000) for i in range(17)]
+    p = Pool(base); small = [p.file(f's{i}', 2000) for i in range(17)]; out = base + '/o'
     big, passing = p.file('big', 1650000), p.file('passing', 1048576 + 12000)
     p.all([f'put {small[i]} f{i:02d}' for i in range(14)] + ['mkdir d', f'put {small[16]} d/x', f'put {big} big']); p.ok('settle')
     p.all([f'get big {out}', f'get big {out}']); p.ok('get', 'f00', out)
@@ -105,7 +105,8 @@ def reads(base):
     p.ok('put', small, 'new'); p.ok('mkdir', 'd'); p.ok('rm', 'b0'); p.ok('check')
     # The same inside one process, where the ring's head is not read back from the saved map.
     p.ok('settle')
-    p.all([f'put {small} again', 'commit'] + [f'get b{i} {out}' for i in range(1, 8) for _ in 'ab'] + [f'put {small} last', 'commit'])
+    code, said = p.lines([f'put {small} again', 'commit'] + [f'get b{i} {out}' for i in range(1, 8) for _ in 'abc'] + [f'put {small} last', 'commit', 'info'])
+    assert code == 0 and ' settles 0 ' in said, f'reading forced a settle: {said[-300:]}'
     p.ok('check'); p.same('last', small)
 def eio(base):
     inject = lambda call, which, n: (HERE + '/build/inject', call, '/' + which, str(n))
@@ -211,11 +212,13 @@ def one(name):
     finally: shutil.rmtree(base)
 
 def main():
+    jobs = 4
+    if '--jobs' in sys.argv: at = sys.argv.index('--jobs'); jobs = int(sys.argv[at + 1]); del sys.argv[at:at + 2]
     if not os.path.exists(HERE + '/build/inject'):     subprocess.run(['cc', '-O2', HERE + '/tests/inject.c', '-o', HERE + '/build/inject'], check=True)
     if not os.path.exists(HERE + '/build/trace'):     subprocess.run(['cc', '-O2', HERE + '/tests/trace.c', '-o', HERE + '/build/trace'], check=True)
     parts = [stale, trailer, full, reads, eio, record, nodes, midway, stream, start]
     chosen = [f for f in parts if not sys.argv[1:] or f.__name__ in sys.argv[1:]]; bad = 0
-    with concurrent.futures.ProcessPoolExecutor(4) as pool:
+    with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
         for part, complaint in zip(chosen, pool.map(one, [part.__name__ for part in chosen])):
             print(f'FAILED {part.__name__}: {complaint}' if complaint else f'ok     {part.__name__}', flush=True); bad += bool(complaint)
     print(f'regress: {len(chosen)}/{len(parts)} run, {bad} failed, {"complete" if len(chosen) == len(parts) else "partial"}')

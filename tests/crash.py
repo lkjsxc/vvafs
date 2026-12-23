@@ -121,7 +121,7 @@ def record(base):
     assert len(acks) == len(states) - 1, (acks, len(states))
     met = during(events, acks)
     print(f'workload: {met[0]} commits during a settle, {met[1]} settles; ' + [l for l in open(text).read().splitlines() if 'steps' in l][-1])
-    assert met[0] >= 10, 'no commit came between two parts of a settle'
+    if not FIRST: assert met[0] >= 10, 'no commit came between two parts of a settle'
     return start, events, dict(zip(acks, states[1:])), files, script
 
 
@@ -384,6 +384,9 @@ def spread(pool, work, jobs, plan, label):
     done, bad, tallies = 0, [], {}
     for result in pool.map(work, jobs):
         done += result[0]; bad += result[1]
+        if bad and FIRST:
+            print(f'{label}: stopped at the first violation\n  {bad[0]}', flush=True)
+            pool.shutdown(cancel_futures=True); raise SystemExit(1)
         for k, v in (result[2] if len(result) > 2 else {}).items(): tallies[k] = tallies.get(k, 0) + v
     state = 'complete' if done == plan and done > 0 else 'partial'
     print(f'{label}: {done}/{plan} cases, {len(bad)} violations, {state} {tallies or ""}', flush=True)
@@ -392,15 +395,17 @@ def spread(pool, work, jobs, plan, label):
 
 
 def main():
-    global ROOT, START_EPOCH
+    global ROOT, START_EPOCH, FIRST
     ap = argparse.ArgumentParser()
     ap.add_argument('parts', nargs='*', default=[])
     ap.add_argument('--jobs', type=int, default=4)
     ap.add_argument('--extra', type=int, default=4, help='random survivors per event')
     ap.add_argument('--stride', type=int, default=1, help='test every Nth crash case or flip')
+    ap.add_argument('--first', action='store_true', help='stop at the first violation')
     ap.add_argument('--share', default='1/1', help='K/N: only the Kth of N equal shares of the crash cases')
     ap.add_argument('--seed', type=int, default=1)
     o = ap.parse_args()
+    FIRST = o.first
     parts = o.parts or ['crash', 'twice', 'kill', 'flip', 'mix']
     ROOT = tempfile.mkdtemp(prefix='vvafs-crash-', dir='/tmp')
     ok = True
@@ -415,7 +420,7 @@ def main():
         with concurrent.futures.ProcessPoolExecutor(o.jobs) as pool:
             if 'crash' in parts:
                 k, n = map(int, o.share.split('/')); cases = list(crash_cases(events, o.seed, o.extra))[::o.stride][k - 1::n]
-                size = max(1, len(cases) // (o.jobs * 4))
+                size = 25 if FIRST else max(1, len(cases) // (o.jobs * 4))
                 jobs = [(start, events, models, cases[i:i + size]) for i in range(0, len(cases), size)]
                 ok &= spread(pool, crash_chunk, jobs, len(cases), 'crash')
             if 'twice' in parts:
@@ -442,7 +447,7 @@ def main():
                 for label, cases, images, epoch, strict in (('flip one bit per used sector', single, final, top, False), ('flip every byte of both newest records', records, final, top, True), ('flip 2-200 bits at once', many, final, top, False),
                                                             ('flip one bit of a settled SSD', cache, calm, rest, True)):
                     cases = cases[::o.stride]
-                    size = max(1, len(cases) // (o.jobs * 4))
+                    size = 25 if FIRST else max(1, len(cases) // (o.jobs * 4))
                     jobs = [(images, model, epoch, strict, cases[i:i + size]) for i in range(0, len(cases), size)]
                     ok &= spread(pool, flip_chunk, jobs, len(cases), label)
         if 'mix' in parts:

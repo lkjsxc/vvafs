@@ -65,16 +65,19 @@ aged one. (b) None was found among the simulated crashes.
 
 | Device | Front | Rest |
 | --- | --- | --- |
-| Fast | 16 record slots, two copies of each; the cache map | A ring. Unsettled blocks are protected; older ones are cache and are overwritten in turn. |
+| Fast | 16 record slots, two copies of each; the cache map; a small log of clean copies, a tenth of the rest | A ring. Unsettled blocks are protected; older ones are cache and are overwritten in turn. |
 | Slow | 16 record slots, two copies of each | Extents, handed out upward, then from what a sweep finds unused. |
 
 - Nodes and files under 1 MiB go to the ring. Larger files go straight to the HDD, where they stream; writing them twice
   would only wear the SSD. Contents up to 2 KiB live in the tree itself.
-- Data read from the HDD enters the ring on its second read, so one scan does not flush the cache. Nodes enter at once.
-  A block reused when three quarters of the ring has passed is written again at the head.
-- A settle runs when half of the ring is unsettled.
+- The read cache is [S3-FIFO][s3] over two logs. A block read from the HDD enters the small log. If it is read twice there, or
+  comes back within about a ring's worth after leaving it, it enters the ring. When the ring's head reaches a clean copy that has been
+  read since it was written, the copy is written again at the head; one that has not is overwritten.
+- A settle begins when a quarter of the ring is unsettled and runs in parts, described below.
 - A commit is: blocks, sync, record twice, sync. Two copies under one sync let a single damaged sector never roll the
   pool back. A crash can damage both, and so can two bad sectors; the tool then opens the previous commit **and says so**.
+- A sweep walks the settled tree a few nodes at a time, level by level in disk order, between commits. It begins when three quarters of
+  the space that the last one found is used. What was handed out since it began counts as used.
 - No commit may leave more in the ring than the HDD surely has room for, counting fragmentation. Growing work also leaves
   a reserve of 1/64 of the HDD (at least 512 KiB), deleting files half of it, and removing snapshots may use it all. So a
   full pool can always be emptied.
@@ -82,6 +85,22 @@ aged one. (b) None was found among the simulated crashes.
   program believes it never wrote.
 - After a killed process, the newest record may exist only in the host's cache. It is synced again before anything the
   previous commit needs is overwritten.
+
+## Settling without making writers wait
+
+A program here has one thread for the disks: the language has no concurrent I/O ([gap 2](gaps.md)). So nothing can happen behind a
+writer's back, and the question is only how the work is divided. At first a settle copied half of the ring in one go, inside one commit.
+
+Now each commit does a share: twice as many bytes as it wrote itself, and one sync of the HDD at the end. That sync is the admission
+control. A writer waits as long as the HDD really needs for that share, whatever its speed is that day, so no rate has to be guessed.
+
+Commits go on in between, so the tree being copied grows old. A settle of an old tree would need a second kind of record, and a way
+to tell newer trees where their blocks went. Instead it works like moving a running virtual machine: when the old tree is
+done, start again with the newest one. Everything they share is already copied, and at twice the speed of the writer each
+round is about half the size of the one before. When a round ends and no commit came in between, both records are written, in the same
+order as before. A power cut in the middle costs only the copies made so far, and the next sweep finds that space again.
+
+The price: nodes that change in every round are copied more than once, there are more syncs, and a program that ends finishes the settle first.
 
 ## The digest
 
