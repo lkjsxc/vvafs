@@ -60,9 +60,10 @@ pub fn step(ring: usize) -> usize { if ring / 64 > 8388608 { 8388608 } else { ri
 #[authority()]
 pub fn settle_share(written: usize, ring: usize) -> usize { written * 2 + step(ring) }
 
-/// Look for free slow space once three quarters of what the last sweep left is used.
+/// Look for free slow space once half of what the last sweep left is used. Not later: the reserve and the
+/// ring need a part of the rest, and a sweep that is not done when they do is finished in one go.
 #[authority()]
-pub fn sweep_due(room: usize, found: usize) -> bool { room < found / 4 }
+pub fn sweep_due(room: usize, found: usize) -> bool { room < found / 2 }
 
 /// How many nodes a sweep reads after `written` new bytes: enough to finish the `known` ones
 /// before half of the room is used, and few enough to keep the wait near a second.
