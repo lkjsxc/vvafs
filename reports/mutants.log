@@ -3,19 +3,19 @@ ok      publish a commit nobody flushed: refused (claimed refused) | src/fs.vva:
 ok      flush and forget to publish: refused (claimed refused) | src/fs.vva:190:5: E_OBLIGATION cannot drop flushed: live must-consume obligation; move its payload in a discharging operation
 ok      publish one flush twice: refused (claimed refused) | src/fs.vva:198:68: E_MOVE flushed is uninitialized or moved on a reachable path
 ok      keep a failed group half applied: refused (claimed refused) | src/main.vva:78:1: E_OBLIGATION cannot drop change: live must-consume obligation; move its payload in a discharging operation
-ok      return bytes read but not verified: refused (claimed refused) | src/pool.vva:376:18: E_PRIVACY field name::Block::buffer is private
+ok      return bytes read but not verified: refused (claimed refused) | src/pool.vva:375:18: E_PRIVACY field name::Block::buffer is private
 ok      decode a node from raw bytes: refused (claimed refused) | src/tree.vva:166:35: E_TYPE type mismatch: expected name::Block, found [u8]; help: make the expression and its declared context use the same type
 ok      let the placement policy sync a disk: refused (claimed refused) | src/place.vva:37:1: E_AUTHORITY function place::hurry exceeds declared authority: file_sync; call path: place::hurry -> disk::sync$origin_6469736b3a3a4469736b3a3a73796e63
-ok      let a read path write: refused (claimed refused) | src/disk.vva:32:5: E_AUTHORITY function disk::read$origin_6469736b3a3a4469736b3a3a72656164$f151<$family::implementation:9$origin_6469736b3a3a4469736b=t25;Self=t25;> excee
-ok      no sync before the record: crash (claimed crash) | event 6 only-last: refused: vvafs: damaged: block at ring position 24576 has no other copy
-ok      no slow sync before the record: crash (claimed crash) | event 79 only-last: commit 8: is damaged
-ok      no sync after the record: crash (claimed crash) | event 9 only-last: opened at commit 2, after 3 was acknowledged
+ok      let a read path write: refused (claimed refused) | src/disk.vva:35:5: E_AUTHORITY function disk::read$origin_6469736b3a3a4469736b3a3a72656164$f151<$family::implementation:9$origin_6469736b3a3a4469736b=t25;Self=t25;> excee
+ok      no sync before the record: crash (claimed crash) | event 5 only-last: refused: vvafs: damaged: block at ring position 24576 has no other copy
+ok      no slow sync before the record: crash (claimed crash) | event 87 drop-one: commit 8: fault: slow block at 905216 is damaged
+ok      no sync after the record: crash (claimed crash) | event 9 none: opened at commit 2, after 3 was acknowledged
 ok      one record copy written: flip (claimed flip) | [('fast', 12288, 0)]: opened silently at commit 18, not 19
 ok      ring overwrites unsettled blocks: regress (claimed regress) | FAILED nodes: (0, 'commit 4\nnote: commit 4 is safe, but settling after it failed: damaged: block at ring position 1433600 has no other copy')
 ok      settle without a slow record: crash (claimed crash) | File "tests/crash.py", line 461, in <module>
-ok      slow record before the slow sync: crash (claimed crash) | event 48 drop-one: commit 7: fault: slow block at 286720 is damaged
-ok      ignore the slow record's space: crash (claimed crash) | event 49 all: commit 7: checked 10 blocks, 216361 bytes, 5 files, 4 folders, 2 trees; 2 stale cache copies, 0 faults
-ok      sweep forgets snapshots: crash (claimed crash) | event 199 torn-back: commit 16: fault: slow block at 139264 is damaged; the fast copy is good
+ok      slow record before the slow sync: crash (claimed crash) | event 55 random-1: commit 7: py is good
+ok      ignore the slow record's space: crash (claimed crash) | event 56 random-0: commit 7: checked 10 blocks, 216361 bytes, 5 files, 4 folders, 2 trees; 2 stale cache copies, 0 faults
+ok      sweep forgets snapshots: crash (claimed crash) | event 220 torn-back: commit 16: fault: slow block at 139264 is damaged; the fast copy is good
 ok      verification always passes: flip (claimed flip) | [('fast', 392596, 7)]: WRONG DATA in again
 ok      accept an old slow image: mix (claimed mix) | old slow at commit 2 was not refused at open: commit 19: block at 1495040 is damaged
 ok      accept an old fast image: mix (claimed mix) | old fast at commit 2 was not refused at open: None
@@ -24,6 +24,5 @@ ok      trust a node copy whose locations nobody vouches for: regress (claimed r
 ok      commit more than the slow device has room for: regress (claimed regress) | FAILED full: ('rm', 'big0'): vvafs: no space left on the slow device
 ok      go on writing after a failed sync: regress (claimed regress) | FAILED eio: ('check',): vvafs: damaged: block at ring position 155648 has no other copy
 ok      let cached copies fill a pinned ring: regress (claimed regress) | FAILED reads: commit 10
-ok      overwrite before confirming an adopted record: twice (claimed twice) | killed at 220, cut at 9.0: refused: vvafs: refused: the fast device is older than the slow one
+ok      overwrite before confirming an adopted record: twice (claimed twice) | killed at 15, cut at 14.0: refused: vvafs: refused: the fast device is older than the slow one
 mutants: 26/26 run, 0 claims wrong, complete
-note: the line "let a read path write" is from a separate rerun after its seeded code was corrected; the rest is one run

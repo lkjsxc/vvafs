@@ -12,9 +12,9 @@ than the last acknowledged one and hold exactly that commit's files.
 
 | Test | Cases | Violations |
 | --- | --- | --- |
-| Power cut after each write and sync; the pool must then accept, settle and sweep more work | 1,782 | 0 |
-| Process killed, a second one works on, then a power cut (22,670 images) | 231 | 0 |
-| Process killed as it enters each write | 245 | 0 |
+| Power cut after each write and sync; the pool must then accept, settle and sweep more work | 2,196 | 0 |
+| Process killed, a second one works on, then a power cut (30,348 images) | 257 | 0 |
+| Process killed as it enters each write | 271 | 0 |
 | One bit flipped in each used sector | 9,656 | 0: 7,730 intact, 1,926 refused some files |
 | Each byte of both copies of the newest SSD record, one at a time | 1,024 | 0, all intact |
 | 2 to 200 bits flipped at once | 400 | 0: 21 intact, 376 refused some files, 3 refused whole |
@@ -25,7 +25,7 @@ A violation is wrong data, a lost acknowledged commit, or a refusal where a good
 eight sequences: failed reads, writes and syncs, full devices, lost records, and `format` and `rescue` killed at each write.
 `tests/witness.py` reads the images with a separate Python decoder and agrees on all 167 names, and on 168 from the slow image alone.
 
-The last full run before this one failed, and the fault was in the tests. One test let `info` finish an interrupted settle
+An earlier full run failed, and the fault was in the tests. One test let `info` finish an interrupted settle
 outside the recorded trace, so it built images that no power cut could leave and reported 43 violations. Five seeded bugs
 also slipped past the test that claimed them. The tests were corrected; the filesystem's source did not change.
 
