@@ -9,9 +9,11 @@ reads    reading files never blocks a later change
 eio      one failed read, write or sync loses no acknowledged file, and nothing is written after a failed sync
 record   the settled commit is still found when the SSD's record of it is lost
 nodes    a group whose nodes do not fit in the ring is refused and harms nothing older
+midway   a failed read or write while a settle is under way, with commits before and after it, loses nothing
+stream   many commits, some refused, while settles and sweeps are always half done
 start    format or rescue killed at any write leaves a pool that opens, or one that can be started again
 """
-import os, random, shutil, struct, subprocess, sys, tempfile
+import concurrent.futures, os, random, shutil, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.environ.get('VVAFS', HERE + '/build/vvafs')
 AREA, PAGE = 131072, 4096
@@ -51,7 +53,7 @@ class Pool:
     def lose_fast(self): self.blank(self.fast, 2 << 20); self.ok('rescue')
 
 def stale(base):
-    p = Pool(base); small = [p.file(f's{i}', 2000) for i in range(17)]; out = base + '/o'
+    p = Pool(base); small = [p.file(f's{i}', 2000) for i in range(17)]
     big, passing = p.file('big', 1650000), p.file('passing', 1048576 + 12000)
     p.all([f'put {small[i]} f{i:02d}' for i in range(14)] + ['mkdir d', f'put {small[16]} d/x', f'put {big} big']); p.ok('settle')
     p.all([f'get big {out}', f'get big {out}']); p.ok('get', 'f00', out)
@@ -141,6 +143,50 @@ def nodes(base):
     p.ok('check'); p.same('base', data)
     assert p.run('get', 'n0000', base + '/o')[0] == 1, 'part of a refused group is visible'
     p.ok('put', data, 'after'); p.ok('settle'); p.ok('check'); p.same('after', data); p.same('base', data)
+def midway(base):
+    inject = lambda call, which, n: (HERE + '/build/inject', call, '/' + which, str(n))
+    for which, call, step in (('fast', 'write', 9), ('slow', 'write', 5), ('fast', 'read', 5)):
+        for n in range(1, 999, step):
+            p = Pool(base, 12 << 20); files = [p.file(f'f{i}', 40000 + 9000 * (i % 5)) for i in range(40)]
+            lines = [f'put {f} t{i % 9}' for i, f in enumerate(files)]
+            code, said = p.lines(lines, 'each', inject=inject(call, which, n))
+            if 'injected' not in said: break
+            failed = [l for l in said.splitlines() if l.startswith('failed: ')]
+            if code and not failed: failed = [f'failed: {line}:' for line in lines]  # it did not even open
+            # A failed commit may or may not have become durable, so its file may hold either version.
+            want = {}
+            for i, f in enumerate(files):
+                if any(line.startswith(f'failed: {lines[i]}:') for line in failed): want.setdefault(f't{i % 9}', []).append(f)
+                else: want[f't{i % 9}'] = [None, f]
+            def whole():
+                p.ok('check')
+                for name, sources in want.items():
+                    if sources[0] is not None: continue
+                    p.ok('get', name, base + '/o'); got = open(base + '/o', 'rb').read()
+                    assert any(got == open(f, 'rb').read() for f in sources[1:]), f'WRONG DATA in {name}, {call} {n} on {which}'
+            whole(); p.ok('sweep'); p.ok('put', files[0], 'more'); p.lose_fast(); whole()
+        assert n > 1, f'{call} on {which} was never injected'
+def stream(base):
+    for seed in range(3):
+        r = random.Random(seed); p = Pool(base, 9 << 20)
+        small = [p.file(f's{i}', 1500 + i) for i in range(500)]; files = [p.file(f'f{seed}-{i}', r.randrange(3000, 90000)) for i in range(60)]
+        p.all(['mkdir d'] + [line for i, f in enumerate(small) for line in [f'put {f} d/{i}'] + ['commit'] * (i % 50 == 49)])
+        want = {f'd/{i}': f for i, f in enumerate(small)}; paused = steps = 0
+        for turn in range(4):
+            lines = []
+            for i in range(180):
+                f = r.choice(files); name = f't{r.randrange(40)}'; lines.append(f'put {f} {name}'); want[name] = f
+                if i % 3 == 0: lines.append(f'put {f} missing/x')
+                if i % 5 == 0: k = r.randrange(500); lines.append(f'put {small[-1]} d/{k}'); want[f'd/{k}'] = small[-1]
+            code, said = p.lines(lines + ['info'], 'each')
+            assert said.count('failed: ') == 60, said[-300:]
+            paused += int(said.split('pauses ')[1].split()[0]); steps += int(said.split('steps ')[1].split()[0])
+            for lost in (False, True)[:1 + (turn == 3)]:
+                if lost: p.ok('settle'); p.lose_fast()
+                p.ok('check')
+                p.all([f'get {name} {base}/o{i}' for i, name in enumerate(want)])
+                for i, (name, f) in enumerate(want.items()): assert open(f'{base}/o{i}', 'rb').read() == open(f, 'rb').read(), f'WRONG DATA in {name}'
+        assert paused >= 20 and steps >= 20, f'only {paused} paused sweeps and {steps} parts of settles'
 def start(base):
     p = Pool(base); x = p.file('x', 60000); p.ok('put', x, 'x'); p.ok('settle'); below = open(p.slow, 'rb').read()
     for verb in ('format', 'rescue'):
@@ -158,16 +204,20 @@ def start(base):
             p.ok('put', x, 'more'); p.ok('settle'); p.ok('check'); p.same('more', x)
         assert 1 < n < 199, f'{verb}: {n}'
 
+def one(name):
+    base = tempfile.mkdtemp(prefix='vvafs-regress-')
+    try: globals()[name](base); return ''
+    except Exception as e: return str(e) if isinstance(e, AssertionError) and str(e) else repr(e)
+    finally: shutil.rmtree(base)
+
 def main():
-    subprocess.run(['cc', '-O2', HERE + '/tests/inject.c', '-o', HERE + '/build/inject'], check=True)
-    subprocess.run(['cc', '-O2', HERE + '/tests/trace.c', '-o', HERE + '/build/trace'], check=True)
-    parts = [stale, trailer, full, reads, eio, record, nodes, start]
+    if not os.path.exists(HERE + '/build/inject'):     subprocess.run(['cc', '-O2', HERE + '/tests/inject.c', '-o', HERE + '/build/inject'], check=True)
+    if not os.path.exists(HERE + '/build/trace'):     subprocess.run(['cc', '-O2', HERE + '/tests/trace.c', '-o', HERE + '/build/trace'], check=True)
+    parts = [stale, trailer, full, reads, eio, record, nodes, midway, stream, start]
     chosen = [f for f in parts if not sys.argv[1:] or f.__name__ in sys.argv[1:]]; bad = 0
-    for part in chosen:
-        base = tempfile.mkdtemp(prefix='vvafs-regress-')
-        try: part(base); print(f'ok     {part.__name__}', flush=True)
-        except AssertionError as e: bad += 1; print(f'FAILED {part.__name__}: {e}', flush=True)
-        finally: shutil.rmtree(base)
+    with concurrent.futures.ProcessPoolExecutor(4) as pool:
+        for part, complaint in zip(chosen, pool.map(one, [part.__name__ for part in chosen])):
+            print(f'FAILED {part.__name__}: {complaint}' if complaint else f'ok     {part.__name__}', flush=True); bad += bool(complaint)
     print(f'regress: {len(chosen)}/{len(parts)} run, {bad} failed, {"complete" if len(chosen) == len(parts) else "partial"}')
     return 1 if bad else 0
 sys.exit(main())

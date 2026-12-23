@@ -201,13 +201,14 @@ impl Fs {
     fn upkeep(&mut self) -> Result<(), Fault> {
         let ring = self.pool.ring();
         let written = self.pool.written() - self.seen;
-        if self.settling.is_none() && !place::settle_due(self.pool.unsettled(), ring) && self.sweeping.is_none() {
+        let due = self.settling.is_some() || place::settle_due(self.pool.unsettled(), ring);
+        if !due && self.sweeping.is_none() {
             self.seen = self.pool.written();
             return Ok(());
         }
         if written < place::step(ring) { return Ok(()); }
         self.seen = self.pool.written();
-        if self.settling.is_some() || place::settle_due(self.pool.unsettled(), ring) {
+        if due {
             match self.settle_part(place::settle_share(written, ring)) {
                 Err(Fault::Full) => { self.sweep()?; self.settle()?; }
                 Err(fault) => return Err(fault),
@@ -329,6 +330,7 @@ impl Fs {
             for (kind, ptr) in held.iter() { sweep.meet(*kind, *ptr); }
         }
         self.sweeping = Some(sweep);
+        self.pool.stats.pauses += 1;
         Ok(())
     }
 

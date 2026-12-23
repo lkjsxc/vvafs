@@ -98,8 +98,8 @@ fn info(fs: &mut Fs, host_: &mut Host) {
     let line = format!("epoch {} settled {} unsettled {} ring {} slow-used {} slow-room {}\n",
         fs.pool.epoch(), fs.pool.settled(), fs.pool.unsettled(), fs.pool.ring(), fs.pool.slow_used(), fs.pool.slow_room());
     host_.say(line.as_str());
-    host_.say(format!("fast-hits {} slow-hits {} stale {} admitted {} renewed {} commits {} settles {} steps {} sweeps {}\n",
-        stats.fast_hits, stats.slow_hits, stats.stale, stats.admitted, stats.renewed, stats.commits, stats.settles, stats.steps, stats.sweeps).as_str());
+    host_.say(format!("fast-hits {} slow-hits {} stale {} admitted {} renewed {} commits {} settles {} steps {} sweeps {} pauses {}\n",
+        stats.fast_hits, stats.slow_hits, stats.stale, stats.admitted, stats.renewed, stats.commits, stats.settles, stats.steps, stats.sweeps, stats.pauses).as_str());
     let (fast, slow) = fs.pool.disks();
     let a = format!("fast reads {} {} writes {} {} syncs {} seeks {}\n", fast.reads, fast.read_bytes, fast.writes, fast.write_bytes, fast.syncs, fast.seeks);
     let b = format!("slow reads {} {} writes {} {} syncs {} seeks {}\n", slow.reads, slow.read_bytes, slow.writes, slow.write_bytes, slow.syncs, slow.seeks);

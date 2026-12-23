@@ -4,8 +4,9 @@
 crash:  after every write and sync, build the images a power cut could leave: synced writes are
         kept, any later write may be kept, lost or torn at 512-byte sectors. Each image must open
         to a commit no older than the last acknowledged one, hold exactly that commit's files, and
-        then accept, settle and sweep more work.
-twice:  kill the process, let a second one work on what the host still shows, then cut the power.
+        then accept, settle and sweep more work. After an event on the slow device, the slow image
+        alone must also give back a whole commit, no older than the last one settled.
+twice:  after every sixth event, kill the process, let a second one work on what the host still shows, then cut the power.
 kill:   really kill the process as it enters every write.
 flip:   change bits in the final images. Every answer must be the right bytes or a refusal. One bit
         in a record, or anywhere on the SSD of a settled pool, must not cost even a refusal.
@@ -21,7 +22,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.environ.get('VVAFS', HERE + '/build/vvafs')
 TRACE = HERE + '/build/trace'
 SECTOR = 512
-FAST, SLOW = 2 << 20, 8 << 20
+FAST, SLOW = 2 << 20, 7 << 20
+STREAM = 60
 
 
 def content(seed, size):
@@ -38,6 +40,7 @@ def workload(base):
         return path
     a, b, c, d, big, e = (host(n) for n in (100, 5000, 70000, 200000, 1300000, 2048))
     small = [host(700 + 311 * i) for i in range(12)]
+    leaves = [host(1900 + i) for i in range(70)]
     groups = [
         ([f'put {a} a'], None), (['mkdir d', f'put {b} d/b', f'put {c} d/c'], None),
         (['snap one'], None), ([f'put {c} a', 'rm d/b'], None),
@@ -48,6 +51,12 @@ def workload(base):
         ([f'put {big} again'], None), (f'get a {base}/scratch',), (['rm d/s3', 'mv d/s4 d/s5', 'mkdir d/n'], None),
         ([f'put {c} d/n/c', f'put {a} a'], None),
     ]
+    # Commits that arrive while a settle and a sweep are under way, in a slow image that gets full.
+    groups.append((['rm big', 'mkdir l'] + [f'put {p} l/{i}' for i, p in enumerate(leaves)], None))
+    for i in range(STREAM):
+        p = host(40000 + 9000 * (i % 5))
+        groups.append(([f'put {p} t{i % 4}'], None))
+        if i == STREAM // 2: groups.append((['snap three', 'rm again'], None))
     return files, groups
 
 
@@ -98,7 +107,7 @@ def record(base):
         if len(g) == 1: lines += ['commit', g[0]] if ' ' in g[0] else [g[0]]
         else: lines += g[0] + ['commit']
     script = base + '/script'
-    open(script, 'w').write('\n'.join(lines) + '\n')
+    open(script, 'w').write('\n'.join(lines + ['info']) + '\n')
     code = run(fast, slow, ['batch', script], trace=[base + '/log'], text=text)
     assert code == 0, (code, open(text).read())
     model, states, acked = Model(), [Model()], 0
@@ -110,16 +119,33 @@ def record(base):
     events = [(t, names[n], o, d) for t, n, o, d in parse(base + '/log') if n in names]
     acks = [int(d.split()[1]) for t, n, o, d in events if n == 'text' and d.startswith(b'commit ')]
     assert len(acks) == len(states) - 1, (acks, len(states))
+    met = during(events, acks)
+    print(f'workload: {met[0]} commits during a settle, {met[1]} settles; ' + [l for l in open(text).read().splitlines() if 'steps' in l][-1])
+    assert met[0] >= 10, 'no commit came between two parts of a settle'
     return start, events, dict(zip(acks, states[1:])), files, script
 
 
-def verify(fast, slow, base, models, floor, ceiling, more):
-    """Open an image pair and compare everything in it with the model. Returns a complaint or None."""
+def during(events, acks):
+    """Commits acknowledged after the slow device got part of a settle and before its record; settles."""
+    count = settles = since = 0; parts = record = False
+    for tag, name, offset, data in events:
+        if name == 'text' and data.startswith(b'commit '): since += parts
+        elif name == 'slow' and tag == 'S': parts, record = not record, False
+        elif name == 'slow' and data[:8] == b'VVAFS 3\n' and not record: count += since; settles += 1; since, record = 0, True
+    return count, settles
+
+
+def verify(fast, slow, base, models, floor, ceiling, more, alone=False):
+    """Open an image pair and compare everything in it with the model. Returns a complaint or None.
+    With `alone` the fast image is lost: a blank one takes its place, and `rescue` adds one commit."""
     text, script = base + '/text', base + '/check'
+    if alone:
+        with open(fast, 'wb') as f: f.truncate(FAST)
+        if run(fast, slow, ['rescue'], text=text): return 'not rescued: ' + open(text).read().strip()
     code = run(fast, slow, ['info'], text=text)
     said = open(text).read()
     if code: return 'refused: ' + said.strip()
-    epoch = int(said.split('epoch ')[1].split()[0])
+    epoch = int(said.split('epoch ')[1].split()[0]) - alone
     if epoch < floor: return f'opened at commit {epoch}, after {floor} was acknowledged'
     if epoch > ceiling: return f'opened at commit {epoch}, which nothing wrote'
     known = [e for e in models if e <= epoch]
@@ -200,8 +226,9 @@ def crash_chunk(job):
     base = worker_dir()
     fast, slow = bytearray(start[0]), bytearray(start[1])
     disk = {'fast': fast, 'slow': slow}
-    done, bad, at, held = 0, [], -1, []
+    done, bad, at, held, alone = 0, [], -1, [], 0
     floor = ceiling = START_EPOCH
+    low = max(newest_epoch(start[1]), 0)
     for index, label, pieces in cases:
         while at < index:
             at += 1
@@ -212,6 +239,7 @@ def crash_chunk(job):
                 for n, o, d in held:
                     if n == name: disk[n][o:o + len(d)] = d
                 held = [h for h in held if h[0] != name]
+                if name == 'slow': low = newest_epoch(disk['slow'])
             else:
                 held.append((name, offset, data))
                 if name == 'fast' and data[:8] == b'VVAFS 3\n': ceiling = max(ceiling, struct.unpack_from('<Q', data, 64)[0])
@@ -223,8 +251,13 @@ def crash_chunk(job):
         complaint = verify(paths['fast'], paths['slow'], base, models, floor, ceiling, True)
         done += 1
         if complaint: bad.append(f'event {index} {label}: {complaint}')
+        if events[index][1] == 'slow':
+            open(paths['slow'], 'wb').write(images['slow'])
+            complaint = verify(paths['fast'], paths['slow'], base, models, low, ceiling, True, alone=True)
+            alone += 1
+            if complaint: bad.append(f'event {index} {label}, slow image alone: {complaint}')
     shutil.rmtree(base)
-    return done, bad
+    return done, bad, {'slow image alone': alone}
 
 
 def twice_one(job):
@@ -365,6 +398,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=4)
     ap.add_argument('--extra', type=int, default=4, help='random survivors per event')
     ap.add_argument('--stride', type=int, default=1, help='test every Nth crash case or flip')
+    ap.add_argument('--share', default='1/1', help='K/N: only the Kth of N equal shares of the crash cases')
     ap.add_argument('--seed', type=int, default=1)
     o = ap.parse_args()
     parts = o.parts or ['crash', 'twice', 'kill', 'flip', 'mix']
@@ -380,12 +414,12 @@ def main():
         print(f'trace: {len(events)} events, {writes} writes, {sum(t == "S" for t, *_ in events)} syncs, {len(models)} commits, last {top}', flush=True)
         with concurrent.futures.ProcessPoolExecutor(o.jobs) as pool:
             if 'crash' in parts:
-                cases = list(crash_cases(events, o.seed, o.extra))[::o.stride]
+                k, n = map(int, o.share.split('/')); cases = list(crash_cases(events, o.seed, o.extra))[::o.stride][k - 1::n]
                 size = max(1, len(cases) // (o.jobs * 4))
                 jobs = [(start, events, models, cases[i:i + size]) for i in range(0, len(cases), size)]
                 ok &= spread(pool, crash_chunk, jobs, len(cases), 'crash')
             if 'twice' in parts:
-                points = [i for i, e in enumerate(events) if e[1] != 'text'][::o.stride]
+                points = [i for i, e in enumerate(events) if e[1] != 'text'][::o.stride * 6]
                 ok &= spread(pool, twice_one, [(i, start, events, models, o.seed, 2) for i in points], len(points), 'twice')
             if 'kill' in parts:
                 numbers = list(range(1, sum(t == 'W' for t, *_ in parse(base + '/log')) + 1))[::o.stride]

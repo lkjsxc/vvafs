@@ -26,6 +26,7 @@ import witness
 MiB, GiB, PAGE = 1 << 20, 1 << 30, 4096
 ap = argparse.ArgumentParser(); ap.add_argument('fast'); ap.add_argument('slow'); ap.add_argument('out'); ap.add_argument('phase', nargs='+')
 ap.add_argument('--tool', default=os.environ.get('VVAFS', HERE + '/../build/vvafs'))
+ap.add_argument('--rival', nargs=2, action='append', default=[], metavar=('NAME', 'TOOL'), help='another build that reads the same pool, for `place`')
 ap.add_argument('--fast-device', required=True, help='name under /sys/block'); ap.add_argument('--slow-device', required=True)
 ap.add_argument('--until', type=float, required=True, help='Unix time at which everything stops')
 ap.add_argument('--probe', help='a URL on this host whose answer time must not suffer')
@@ -131,12 +132,12 @@ def images(pair):
         print(f'{os.path.basename(path)}: {size / GiB:.2f} GiB, {extents}', flush=True)
     return made
 
-def run(watch, pair, *args):
+def run(watch, pair, *args, tool=None):
     """One vvafs process. Returns (time, line) pairs, with the start first."""
     fast, slow = paths(pair)
     with open(fast, 'r+b', 0) as f, open(slow, 'r+b', 0) as s:
         lines = [(time.time(), 'start')]
-        p = subprocess.Popen([o.tool, *args], stdin=f, stdout=s, stderr=subprocess.PIPE, text=True)
+        p = subprocess.Popen([tool or o.tool, *args], stdin=f, stdout=s, stderr=subprocess.PIPE, text=True)
         watch.child = p.pid
         for line in p.stderr: lines.append((time.time(), line.strip())); watch.write(said=line.strip())
         code = p.wait(); watch.child = None; lines.append((time.time(), 'end'))
@@ -276,13 +277,13 @@ def place():
         r = random.Random(100 + seed); rank = list(range(n)); r.shuffle(rank)
         reads = r.choices(rank, [1 / (i + 1) ** 0.9 for i in range(n)], k=5 * n); half = len(reads) // 2
         parts = [reads[:half], list(range(n)), reads[half:]]
-        def ours():
+        def ours(tool=None):
             # A fresh ring: clear the fast image, then restart the pool from the slow one.
             with open(fast, 'r+b') as f: f.write(bytes(131072 + 4096)); f.flush(); os.fsync(f.fileno())
-            run(w, 'place', 'rescue'); cold('place')
+            run(w, 'place', 'rescue', tool=tool); cold('place')
             lines = ['info']
             for part in parts: lines += [f'get n{i} {out}' for i in part] + ['info']
-            said = run(w, 'place', 'batch', script(lines))
+            said = run(w, 'place', 'batch', script(lines), tool=tool)
             marks = [(t, line.split()) for t, line in said if line.startswith('slow reads')]
             return [m[0] for m in marks], [int(m[1][2]) for m in marks], [int(m[1][3]) for m in marks], int(marks[-1][1][-1])
         def cached(room):
@@ -307,8 +308,8 @@ def place():
             os.close(s); os.close(c); return t, count, size, count[-1]
         with Watch('place', [fast, slow], drop=True) as w:
             seen = witness.Pool(fast, slow); ring = seen.ring + seen.small
-            arms = [('vvafs', ours), ('LRU', lambda: cached(ring))]
-            if seed % 2: arms.reverse()
+            arms = [('vvafs', ours), ('LRU', lambda: cached(ring))] + [(name, lambda tool=tool: ours(tool)) for name, tool in o.rival]
+            arms = arms[seed % len(arms):] + arms[:seed % len(arms)]
             if seed == 0: arms.append(('no fast device', lambda: cached(0)))
             for name, arm in arms:
                 w.write(arm=name, seed=seed); a = device(o.slow_device); t, count, size, seeks = arm(); b = device(o.slow_device)

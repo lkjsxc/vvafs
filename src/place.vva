@@ -64,6 +64,6 @@ pub fn sweep_due(room: usize, found: usize) -> bool { room < found / 4 }
 /// before half of the room is used, and few enough to keep the wait near a second.
 #[authority()]
 pub fn sweep_share(written: usize, known: usize, room: usize) -> usize {
-    let share = 16 + known * (written / 4096) / (room / 8192 + 1);
+    let share = 4 + known * (written / 4096) / (room / 8192 + 1);
     if share > 256 { 256 } else { share }
 }

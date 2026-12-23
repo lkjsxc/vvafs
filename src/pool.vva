@@ -41,6 +41,8 @@ pub struct Stats {
     /// Parts of settles, each with its own sync of the slow device.
     pub steps: usize,
     pub sweeps: usize,
+    /// Sweeps left unfinished for a commit to go first.
+    pub pauses: usize,
 }
 
 pub struct Pool {
