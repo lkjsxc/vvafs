@@ -74,7 +74,7 @@ def main():
                 if found: got = '+'.join(found)
             good = got == expect or (expect in got.split('+'))
             done += 1; wrong += not good
-            print(f'{"ok     " if good else "WRONG  "} {name}: {got} (claimed {expect}) | {why}', flush=True)
+            print(f'{"ok     " if good else "WRONG  "} {name}: {got} (claimed {expect}) | {why.replace(HERE + '/', '')}', flush=True)
         finally: shutil.rmtree(d)
     print(f'mutants: {done}/{len(plan)} run, {wrong} claims wrong, {"complete" if done == len(plan) and not only else "partial"}')
     return 1 if wrong or done != len(plan) else 0

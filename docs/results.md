@@ -1,7 +1,8 @@
 # Results
 
-23 December 2026, compiler `0d89dc42`. Everything ran on two regular files on one NVMe drive (btrfs), through the host's page
-cache, on a shared machine. **No real disk, no HDD and no real power cut was involved.** Logs are in `reports/`.
+23 December 2026, compiler `0d89dc42`. Everything ran on two regular files (btrfs), through the host's page cache, on a shared
+and busy machine. "Two real disks" below used one file on an NVMe drive and one on a 4 TB HDD; all other sections used files on
+one NVMe drive or in memory. **No raw device and no real power cut was involved.** Logs are in `reports/`.
 
 ## Crashes and damage
 
@@ -46,11 +47,79 @@ type slip in it, not the write.
 
 What this says about the ideas:
 
-- The compiler stops the mistakes the types were designed for, before any test runs. I did not measure how many of those
-  eight the tests would also have caught, so test (c) of idea 1 is still open.
+- The compiler stops the mistakes the types were designed for, before any test runs. The tests would have found most of them too: see the next section.
 - Every *ordering* mistake inside `flush` and `publish` compiles. The types say that a flush happened, not that it was right.
 - The worst bug in the first version was a cache bug that compiled and broke a settled tree. That did prove the first
   form of idea 1 wrong. The seal is the repair, and removing it is now one of the seeded bugs.
+
+## What the types add
+
+`tests/relaxed.py` removes the one type or ceiling that refuses each of the eight bugs, seeds the bug again and runs every test
+(crash cases thinned to every third or seventh). Each relaxation alone passes all tests.
+
+| Bug | Caught by |
+| --- | --- |
+| Publish a commit nobody flushed | crash, twice |
+| Flush and forget to publish | all nine tests |
+| Publish one flush twice | **nothing** |
+| Keep a failed group half applied | regress only |
+| Return bytes read but not verified | six tests |
+| Decode a node from raw bytes | flip only |
+| Let the placement policy sync a disk | **nothing** |
+| Let a read path write | all nine tests |
+
+The tests caught six of eight. The two they missed cost an extra record write and an extra sync; I know of no data they could lose.
+A harmful neighbour of the second, a policy that *writes* to a disk, was caught by five tests. So for these eight bugs the types
+gave earlier and more certain refusal, not safety that the tests lacked. Two of the six were caught by a single test each, which is
+where a type is worth most. By test (c) of idea 1 the types earned less than I had hoped.
+
+## Two real disks
+
+The fast image was a file on an NVMe drive, the slow one a file on a 4 TB HDD, both preallocated and not copy-on-write. Other work was
+running on the machine (load 29 to 55 on 32 threads), so differences of a few percent mean nothing. `tests/disks.py` repeats this.
+The writes were larger than any cache: 24 GiB of files through a 4 GiB ring with a sync for every commit. The read test dropped both images
+from the page cache twice a second.
+
+**A fault this found.** A write that ended inside a page made the host read that page from the disk first. In a nearly full pool a settle
+made about 6,300 HDD reads and ran at about 20 MB/s. Whole pages are written now, and almost none of those reads remain.
+
+**Does settling keep up?** Yes at first, and less as the pool ages. Each commit is 32 MiB of files between 2 KB and 900 KB.
+
+| Work | Before the fix | Now |
+| --- | --- | --- |
+| 25.8 GB of new files, 4 GiB ring | 53 MB/s, longest commit 33 s | 65 MB/s, 24 s |
+| 18.3 GB of new files, 1 GiB ring | 60 MB/s, 8 s | 57 to 69 MB/s, 8 s |
+| Then replace 12.9 GB at random, first round | 16 MB/s, 34 s | 28 MB/s, 10 s |
+| Second round | not measured | 21 MB/s, 12 s |
+| Third round | not measured | 15 MB/s, 79 s |
+
+The HDD itself took 102 to 180 MB/s from a plain program. While a settle ran, it wrote a median of 100 MB/s into an empty pool and 74, 53 and
+48 MB/s in the three rounds: free space gets scattered, and one settle of 500 MB grows from about 1,100 writes to 5,200. The settled
+commit never fell much more than half a ring behind, but only because **writers wait while a settle runs**. The "Before" column and the first
+"Now" row are single runs. In that row the input files were probably read again from the same HDD, so it may be too low.
+
+**What happens when the fast image fills?** One group of 6.4 GB, one and a half times the ring, was accepted whole at 97 MB/s. The part
+that did not fit went straight to the HDD.
+
+**Does the placement policy beat LRU? No.** 80,000 skewed reads and one full scan over 16,000 small files spread across 80 GiB, a ring of about
+a fifth of their size, three seeds:
+
+| | Slow reads | HDD busy | Time |
+| --- | --- | --- | --- |
+| No fast device (one seed) | 96,000 | 311 s | 341 s |
+| A real LRU cache of the same size | 42,704 to 42,900 | 155 to 156 s | 167 to 170 s |
+| vvafs | 41,237 to 41,329 | 160 to 162 s | 186 to 203 s |
+
+vvafs asked the HDD for 4% fewer blocks and still kept it busy slightly longer, and took 11 to 19% more time. The LRU is a Python
+program that verifies nothing and knows every place in advance, so part of the time is the price of a filesystem. The busy time is not.
+
+**Is the HDD model right?** For one read far from the last, nearly: 7 ms within 1 GiB and 9 to 11 ms across 79 GiB, against 8 ms assumed. Streams
+ran at 133 to 189 MB/s, against 180. For whole workloads, no: it predicted 334 s for vvafs and 779 s without a fast device, about twice the real
+time, because it charges a seek for every read. Many of these reads were neighbours or, probably, already in the drive's own cache: all the small
+files together are only 0.3 GB. The modelled 8% gain over LRU in the section below should be read with that in mind.
+
+**Checking is slow.** `check` of the aged pool found no fault in 374,232 blocks, and took 75 minutes for 18.4 GB. It reads in tree order,
+about one seek for each block. Reading in disk order would be the repair; it is not written.
 
 ## Speed against plain files
 
@@ -95,4 +164,6 @@ on it is not a general result.
 - One group's tree nodes must fit in the ring; a larger group is refused whole. Nodes are never merged after deletions.
 - The digest does not protect against someone who can read the raw device.
 - `format` and `rescue` were tested by killing the process, not with simulated power cuts.
-- Not measured: whether settling keeps up with sustained writes on a real HDD, which is test (a) of idea 2.
+- Writers wait while a settle runs: up to 24 s with a 4 GiB ring, and once 79 s in an aged pool.
+- The slow device fragments as files are replaced, and nothing tidies it.
+- The largest pool tested held 86 GB of files. No raw device was used.

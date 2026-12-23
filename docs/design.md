@@ -40,6 +40,9 @@ respect; here a change that lets policy touch a disk, or uses unverified bytes, 
 or cache bug returns wrong data, or loses acknowledged data, and still compiles. (c) Seeded bugs of this class are caught
 by the tests just as early, so the types add nothing.
 
+**What happened.** (a) Hashing keeps up with one HDD, with nothing to spare. (b) It happened once, before the seal. (c) Mostly true for the
+eight bugs tried: tests caught six, and the other two were harmless ([results](results.md)).
+
 ## Idea 2: the SSD holds time, not truth
 
 The HDD always holds one complete, self-contained commit with its own record. New commits live in a ring on the SSD until a
@@ -54,6 +57,9 @@ and are refused here.
 
 **What would prove it wrong.** (a) Settling writes so much that the HDD falls behind; then the promise is empty because the
 settled commit is always old. (b) A crash point exists where neither device opens to an acceptable commit.
+
+**What happened.** (a) On a real HDD settling keeps up because writers wait for it, up to 24 s at a time in a fresh pool and once 79 s in an
+aged one. (b) None was found among the simulated crashes.
 
 ## Layout and policy
 
