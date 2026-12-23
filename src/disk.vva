@@ -1,5 +1,8 @@
 //! One image file. All host I/O of the filesystem goes through these four operations.
 
+/// Every place on a device starts and ends on a page.
+pub const PAGE: usize = 4096;
+
 pub struct Disk {
     file: File,
     pub size: usize,
@@ -45,16 +48,26 @@ impl Disk {
         Ok(())
     }
 
+    /// Write `bytes` and zeros up to the end of the last page. `at` starts a page, and the whole
+    /// last page belongs to the caller. A shorter write would make the host read that page first:
+    /// one seek for each block on a slow disk.
     #[authority(file_seek, file_write)]
     pub fn write(&mut self, at: usize, bytes: &[u8]) -> Result<(), i64> {
-        if at + bytes.len() > self.size { return Err(28); }
+        let whole = bytes.len() / PAGE * PAGE;
+        let end = (bytes.len() + PAGE - 1) / PAGE * PAGE;
+        if at + end > self.size { return Err(28); }
         self.go(at)?;
         self.at = usize::MAX;
         self.dirty = true;
-        self.file.write_all(bytes)?;
-        self.at = at + bytes.len();
+        if whole > 0 { self.file.write_all(&bytes[..whole])?; }
+        if whole < end {
+            let mut last = [0u8; 4096];
+            last[..bytes.len() - whole].copy_from_slice(&bytes[whole..]);
+            self.file.write_all(&last)?;
+        }
+        self.at = at + end;
         self.writes += 1;
-        self.write_bytes += bytes.len();
+        self.write_bytes += end;
         Ok(())
     }
 

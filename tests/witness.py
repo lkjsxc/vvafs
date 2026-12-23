@@ -9,10 +9,13 @@ import hashlib, operator, os, struct, subprocess, sys, tempfile
 AREA, PAGE = 131072, 4096
 def blake(b): return hashlib.blake2b(b, digest_size=32).digest()
 def word(b, at): return struct.unpack_from('<Q', b, at)[0]
+class Image:
+    def __init__(self, path): self.fd = os.open(path, os.O_RDONLY)
+    def __getitem__(self, part): return os.pread(self.fd, part.stop - part.start, part.start)
 class Pool:
     def __init__(self, fast, slow):
-        self.disk = {'slow': open(slow, 'rb').read()}
-        if fast: self.disk['fast'] = open(fast, 'rb').read()
+        self.disk = {'slow': Image(slow)}
+        if fast: self.disk['fast'] = Image(fast)
         best = {}
         for role, tag in (('fast', 1), ('slow', 2)):
             for i in range(32 if role in self.disk else 0):

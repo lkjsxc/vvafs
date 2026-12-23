@@ -3,14 +3,13 @@
 //! The fast device is a ring written front to back. Between `tail` and `head` lie blocks with no
 //! slow copy; everything older is cache and is overwritten in turn. The slow device holds extents.
 use std::collections::HashMap;
-use crate::disk::Disk;
+use crate::disk::{Disk, PAGE};
 use crate::fault::Fault;
 use crate::name::{Block, Key, Kind, LARGEST, seal};
 use crate::place::{Admit, Place};
 use crate::place;
 use crate::record::{AREA, Ptr, Record, Role, SLOT, SLOTS, newest, put_word, word};
 
-const PAGE: usize = 4096;
 /// The largest stored node. Nodes split before they pass it.
 pub const NODE: usize = 16384;
 const MAP_MAGIC: usize = 0x3150414d53465656usize;

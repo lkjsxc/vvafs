@@ -1,0 +1,15 @@
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  clean-clone:
+    # Bootstraps the pinned compiler, builds, compares the digest and runs the quick tests.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh
+      - run: tests/basic.sh && tests/full.sh
+      - run: python3 tests/regress.py
+      - run: python3 tests/witness.py --test

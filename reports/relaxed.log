@@ -1,0 +1,10 @@
+publish a commit nobody flushed: caught by crash, twice [the commit path skips both syncs]
+flush and forget to publish: caught by basic, full, regress, witness, crash, twice, kill, flip, mix
+publish one flush twice: NOT CAUGHT
+keep a failed group half applied: caught by regress
+return bytes read but not verified: caught by full, regress, crash, twice, flip, mix
+decode a node from raw bytes: caught by flip [the raw bytes come straight from the stated place]
+let the placement policy sync a disk: NOT CAUGHT [called after every commit]
+let the placement policy write to a disk: caught by full, regress, witness, crash, kill [not one of the eight: a harmful neighbour of the one above]
+let a read path write: caught by basic, full, regress, witness, crash, twice, kill, flip, mix
+relaxed: 9/9 run, 0 unusable, complete
