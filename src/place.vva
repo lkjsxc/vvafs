@@ -47,6 +47,10 @@ pub fn evict(log: Log, hits: usize) -> Fate {
 #[authority()]
 pub fn settle_due(unsettled: usize, ring: usize) -> bool { unsettled > ring / 4 }
 
+/// Past this, settle after every commit, however small: many short runs of the program may add up to it.
+#[authority()]
+pub fn overdue(unsettled: usize, ring: usize) -> bool { unsettled > ring / 8 * 5 }
+
 /// The least worth a sync of the slow device.
 #[authority()]
 pub fn step(ring: usize) -> usize { if ring / 64 > 8388608 { 8388608 } else { ring / 64 } }

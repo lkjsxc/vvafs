@@ -82,6 +82,9 @@ pub struct Pool {
     cache: Cache,
     /// Read out of a log just before their places were overwritten, waiting to be written again.
     displaced: Vec<(Saved, Vec<u8>)>,
+    /// Blocks of a commit are being written. Until it is published, no clean copy may take ring space:
+    /// it would count against the room that a commit, above all one that deletes, is promised.
+    building: bool,
     /// Blocks the settle under way has copied already, by short name, and their bytes on the slow device.
     moved: HashMap<u64, Ptr>,
     copied: usize,
@@ -135,8 +138,8 @@ impl Pool {
         let (small, base, ring) = ring_of(record.fast_size);
         Pool {
             fast, slow, key: Key::new(record.seed), below, confirmed: false, below_confirmed: false, poisoned: false,
-            head: record.head, pinned: pin(&record), data_waits: true, from_below: false, slow_end: record.slow_end, free: Vec::new(), fresh: None, kept: (record.slow_end, Vec::new(), 0), swept: 0, ring, base, small,
-            cache: Cache::new(base - small, ring), displaced: Vec::new(), moved: HashMap::new(), copied: 0, written: 0, buffers: Vec::new(), notes: Vec::new(), stats: Stats::default(), record,
+            head: record.head, pinned: pin(&record), data_waits: pin(&record).is_some(), from_below: false, slow_end: record.slow_end, free: Vec::new(), fresh: None, kept: (record.slow_end, Vec::new(), 0), swept: 0, ring, base, small,
+            cache: Cache::new(base - small, ring), displaced: Vec::new(), building: false, moved: HashMap::new(), copied: 0, written: 0, buffers: Vec::new(), notes: Vec::new(), stats: Stats::default(), record,
         }
     }
 
@@ -288,11 +291,12 @@ impl Pool {
     }
 
     /// Write into the ring. `short` and `hits` are for the cache alone.
-    fn append(&mut self, bytes: &[u8], short: u64, hits: usize) -> Result<Option<usize>, Fault> {
+    /// With `saving`, what it overwrites may be saved, and `rewrite` must follow.
+    fn append(&mut self, bytes: &[u8], short: u64, hits: usize, saving: bool) -> Result<Option<usize>, Fault> {
         self.confirm()?;
         let start = match self.reserve(bytes.len()) { Some(start) => start, None => return Ok(None) };
         let end = start + round_up(bytes.len());
-        self.save_from(Log::Main, end);
+        self.save_from(Log::Main, end, saving);
         let at = self.physical(start);
         io("write fast", self.fast.write(at, bytes))?;
         self.head = end;
@@ -302,17 +306,17 @@ impl Pool {
 
     /// Append something the slow device does not have.
     fn append_pinned(&mut self, bytes: &[u8], short: u64) -> Result<Option<usize>, Fault> {
-        let at = self.append(bytes, short, 0)?;
+        self.building = true;
+        let at = self.append(bytes, short, 0, false)?;
         if self.pinned.is_none() { self.pinned = at; }
-        self.rewrite();
         Ok(at)
     }
 
     /// Read what the policy wants to keep of the part of a log that ends at `end`.
-    fn save_from(&mut self, log: Log, end: usize) {
+    fn save_from(&mut self, log: Log, end: usize, saving: bool) {
         while let Some(saved) = self.cache.displace(log, end) {
             let size = match log { Log::Main => self.ring, Log::Small => self.cache.size };
-            if self.displaced.len() == SAVES || saved.at % size + saved.length > size { continue; }
+            if !saving || self.displaced.len() == SAVES || saved.at % size + saved.length > size { continue; }
             let at = match log { Log::Main => self.physical(saved.at), Log::Small => self.small + saved.at % size };
             let mut buffer = self.buffer();
             match self.fast.read(at, &mut buffer[..saved.length]) {
@@ -423,8 +427,7 @@ impl Pool {
     pub fn settle_node(&mut self, bytes: &[u8], named: usize) -> Result<Ptr, Fault> {
         let mut ptr = Ptr { name: self.key.name(Kind::Node, &bytes[..named]), length: bytes.len(), fast: 0, slow: 0, seal: seal(&bytes[named..]) };
         ptr.slow = self.write_slow(bytes)?;
-        if let Some(at) = self.append(bytes, short(&ptr), 0)? { ptr.fast = at; }
-        self.rewrite();
+        if let Some(at) = self.append(bytes, short(&ptr), 0, false)? { ptr.fast = at; }
         self.note_move(&ptr);
         Ok(ptr)
     }
@@ -528,12 +531,13 @@ impl Pool {
     fn keep(&mut self, log: Log, short: u64, bytes: &[u8], hits: usize) -> bool {
         if self.poisoned { return false; }
         if log == Log::Small { return self.keep_small(short, bytes, hits); }
+        if self.building { return false; }
         // Behind something unsettled, copies stop at half of the ring: commits need the rest.
         if let Some(from) = self.pinned {
             let end = match self.reserve(bytes.len()) { Some(start) => start + round_up(bytes.len()), None => return false };
             if end - from > self.ring / 2 { return false; }
         }
-        match self.append(bytes, short, hits) {
+        match self.append(bytes, short, hits, true) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(fault) => { self.note(format!("could not cache a block: {}", fault)); false }
@@ -547,7 +551,8 @@ impl Pool {
         let mut start = self.cache.head;
         if start % size + bytes.len() > size { start = (start / size + 1) * size; }
         let end = start + round_up(bytes.len());
-        self.save_from(Log::Small, end);
+        let saving = !self.building;
+        self.save_from(Log::Small, end, saving);
         self.cache.head = end;
         match self.fast.write(self.small + start % size, bytes) {
             Ok(_) => { self.cache.put(Log::Small, short, start, bytes.len(), hits); true }
@@ -607,6 +612,7 @@ impl Pool {
                 io("write fast record", write_record(&mut self.fast, &record))?;
                 io("sync fast record", self.fast.sync())?;
                 self.record = record;
+                self.building = false;
                 self.pinned = pin(&record);
                 if self.pinned.is_none() { self.data_waits = false; self.forget_moves(); }
                 self.stats.commits += 1;
@@ -627,6 +633,7 @@ impl Pool {
     /// Forget everything written since the last commit.
     pub fn rewind(&mut self) {
         self.head = self.record.head;
+        self.building = false;
         self.cache.rewind(self.head);
         self.pinned = pin(&self.record);
         self.data_waits = self.pinned.is_some();

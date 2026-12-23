@@ -10,6 +10,8 @@ eio      one failed read, write or sync loses no acknowledged file, and nothing 
 record   the settled commit is still found when the SSD's record of it is lost
 nodes    a group whose nodes do not fit in the ring is refused and harms nothing older
 midway   a failed read or write while a settle is under way, with commits before and after it, loses nothing
+hot      much-read files in the ring cost a full pool no delete and a large group no room
+single   one small commit per process does not let the ring fill up
 stream   many commits, some refused, while settles and sweeps are always half done
 start    format or rescue killed at any write leaves a pool that opens, or one that can be started again
 """
@@ -167,6 +169,31 @@ def midway(base):
                     assert any(got == open(f, 'rb').read() for f in sources[1:]), f'WRONG DATA in {name}, {call} {n} on {which}'
             whole(); p.ok('sweep'); p.ok('put', files[0], 'more'); p.lose_fast(); whole()
         assert n > 1, f'{call} on {which} was never injected'
+def hot(base):
+    out = base + '/o'; p = Pool(base, 8 << 20); x = p.file('x', 1500); big = p.file('big', 1100000); mid = p.file('mid', 131072)
+    p.all([f'put {x} x{i}' for i in range(300)] + [line for i in range(4) for line in ('commit', f'put {big} big{i}')]); p.ok('settle')
+    def pack(source, name):
+        n = 0
+        while p.run('put', source, f'{name}{n}')[0] == 0: n += 1
+        return n
+    mids = pack(mid, 'mid'); p.ok('settle'); p.ok('sweep')
+    for size in (900000, 500000, 300000, 150000, 70000, 30000, 9000, 3000): pack(p.file(f's{size}', size), f'h{size}-')
+    p.ok('settle'); p.ok('sweep'); last = [f'get mid{i} {out}' for i in range(max(0, mids - 12), mids)]
+    p.all([line for line in last for _ in 'abc'])
+    for _ in range(8): p.all(last)
+    for i in range(60): p.ok('rm', f'x{i}')
+    p.ok('check')
+    p = Pool(base); y = p.file('y', 2000); p.all([f'put {p.file(f"m{i}", 131072)} m{i}' for i in range(12)]); p.ok('settle')
+    for _ in range(6): p.all([f'get m{i} {out}' for i in range(12)])
+    for turn in range(4): p.all([f'put {y} g{turn}-{i}' for i in range(400)])
+    p.ok('check')
+def single(base):
+    p = Pool(base); x = p.file('x', 7000); most = 0
+    for i in range(400):
+        p.ok('put', x, f'x{i % 50}'); said = p.ok('info')
+        most = max(most, int(said.split('unsettled ')[1].split()[0]) / p.ring)
+    assert most < 0.75, f'{most:.0%} of the ring was unsettled'
+    p.ok('check')
 def stream(base):
     for seed in range(3):
         r = random.Random(seed); p = Pool(base, 9 << 20)
@@ -216,7 +243,7 @@ def main():
     if '--jobs' in sys.argv: at = sys.argv.index('--jobs'); jobs = int(sys.argv[at + 1]); del sys.argv[at:at + 2]
     if not os.path.exists(HERE + '/build/inject'):     subprocess.run(['cc', '-O2', HERE + '/tests/inject.c', '-o', HERE + '/build/inject'], check=True)
     if not os.path.exists(HERE + '/build/trace'):     subprocess.run(['cc', '-O2', HERE + '/tests/trace.c', '-o', HERE + '/build/trace'], check=True)
-    parts = [stale, trailer, full, reads, eio, record, nodes, midway, stream, start]
+    parts = [stale, trailer, full, reads, eio, record, nodes, midway, hot, single, stream, start]
     chosen = [f for f in parts if not sys.argv[1:] or f.__name__ in sys.argv[1:]]; bad = 0
     with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
         for part, complaint in zip(chosen, pool.map(one, [part.__name__ for part in chosen])):

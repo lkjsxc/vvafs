@@ -206,7 +206,7 @@ impl Fs {
             self.seen = self.pool.written();
             return Ok(());
         }
-        if written < place::step(ring) { return Ok(()); }
+        if written < place::step(ring) && !place::overdue(self.pool.unsettled(), ring) { return Ok(()); }
         self.seen = self.pool.written();
         if due {
             match self.settle_part(place::settle_share(written, ring)) {
