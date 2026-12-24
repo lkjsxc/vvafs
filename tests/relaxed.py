@@ -6,7 +6,7 @@ run every test. The relaxation alone is run too, because it must change nothing.
 nothing once it compiles (a function nobody calls, a decode of bytes that were verified anyway), the bug is
 made real, and the entry says so.
 """
-import os, re, shutil, subprocess, sys, tempfile
+import os, re, resource, shutil, signal, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLUSH = 'let flushed = self.pool.flush(root, false)?;\n        let epoch = self.pool.publish(flushed)?;'
 FLUSHED = [('pool.vva', 'pub linear struct Flushed {', 'pub struct Flushed {')]
@@ -41,6 +41,9 @@ def build(d, edits):
     r = subprocess.run([HERE + '/tool/valvalia', 'build', d + '/src/main.vva', '-o', d + '/vvafs'], capture_output=True, text=True)
     return (r.stdout + r.stderr)[:600] if r.returncode else ''
 
+def limits():
+    resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)); resource.setrlimit(resource.RLIMIT_FSIZE, (512 << 20, 512 << 20))
+
 def tests(d, jobs):
     """Every test, whichever fail. Crash cases and flips are thinned as in mutants.py."""
     env = dict(os.environ, VVAFS=d + '/vvafs'); crash = ['python3', HERE + '/tests/crash.py']
@@ -48,8 +51,15 @@ def tests(d, jobs):
     plan += [(part, crash + [part, '--jobs', jobs, '--stride', stride]) for part, stride in (('crash', '3'), ('twice', '7'), ('kill', '7'), ('flip', '7'), ('mix', '1'))]
     failed = []
     for name, command in plan:
-        try: code = subprocess.run(command, capture_output=True, env=env, timeout=900).returncode
+        # A seeded bug can make the program write or allocate without end. Limits turn that into a failed test; the
+        # relaxation alone runs under the same ones and must pass. After a timeout the test's workers must go too.
+        began = time.time()
+        p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True, preexec_fn=limits)
+        try: code = p.wait(5400)
         except subprocess.TimeoutExpired: code = 'timeout'
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        p.wait(); print(f'  {name}: exit {code}, {time.time() - began:.0f} s', file=sys.stderr, flush=True)
         if code: failed.append(name if code != 'timeout' else name + ' (timeout)')
     return failed
 

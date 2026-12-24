@@ -6,8 +6,10 @@
 The SSD holds recent changes. The HDD always holds one complete older commit. Losing the SSD takes the pool back to that commit, whole.
 
 Tests used one file on an NVMe drive and one on a 4 TB hard disk, on a busy shared machine. Simulated power cuts and damage found no
-wrong data and no lost acknowledged commit. Settling to the HDD kept up only because writers waited: up to 24 s in a fresh pool, once 79 s in an
-aged one. The placement policy did not beat plain LRU: on one synthetic workload it was 11 to 19% slower. The compiler refused eight seeded
+wrong data and no lost acknowledged commit. Settling to the HDD is now spread over the commits. While the pool has
+room, the longest wait in a run fell from between 8 and 41 s to between 2 and 5 s. In an aged pool long waits are rarer but not gone (268 s once, on a busy disk), the typical
+commit is slower than before, and throughput is no better. The first placement policy lost to LRU and is gone. S3-FIFO replaced it: on one
+synthetic workload it took 8 to 15% less time than LRU inside the same program, but a plain LRU cache outside it was still 2 to 11% faster. The compiler refused eight seeded
 bugs. With the types relaxed, tests caught six of them, and the other two were harmless.
 
 **What is not proven:** real power cuts, raw devices, other machines or disks, months of use, and pools above 86 GB of files.

@@ -1,6 +1,6 @@
 # Results
 
-23 December 2026, compiler `0d89dc42`. Everything ran on two regular files (btrfs), through the host's page cache, on a shared
+23 and 24 December 2026, compiler `0d89dc42`. Everything ran on two regular files (btrfs), through the host's page cache, on a shared
 and busy machine. "Two real disks" below used one file on an NVMe drive and one on a 4 TB HDD; all other sections used files on
 one NVMe drive or in memory. **No raw device and no real power cut was involved.** Logs are in `reports/`.
 
@@ -16,9 +16,9 @@ than the last acknowledged one and hold exactly that commit's files.
 | Of these, after an event on the HDD: the SSD is lost as well, and `rescue` must give a whole commit no older than the last settled one | 4,256 | 0 |
 | Process killed, a second one works on, then a power cut (48,320 images) | 278 | 0 |
 | Process killed as it enters each write | 1,654 | 0 |
-| One bit flipped in each used sector | 14,692 | 0: 7,662 intact, 7,029 refused some files, 1 refused whole |
+| One bit flipped in each used sector | 14,893 | 0: 7,866 intact, 7,026 refused some files, 1 refused whole |
 | Each byte of both copies of the newest SSD record, one at a time | 1,024 | 0, all intact |
-| 2 to 200 bits flipped at once | 400 | 0: 3 intact, 392 refused some files, 5 refused whole |
+| 2 to 200 bits flipped at once | 400 | 0: 2 intact, 394 refused some files, 4 refused whole |
 | One bit flipped in each used sector of the SSD, pool settled | 3,330 | 0, all intact |
 | One image replaced by an older one | 219 | 0: 211 refused, 8 opened as an earlier whole commit |
 
@@ -62,7 +62,9 @@ What this says about the ideas:
 ## What the types add
 
 `tests/relaxed.py` removes the one type or ceiling that refuses each of the eight bugs, seeds the bug again and runs every test
-(crash cases thinned to every third or seventh). Each relaxation alone passes all tests.
+(crash cases thinned to every third or seventh). Each relaxation alone passes all tests. The nine cases ran in seven pieces over two days, on the same
+source. Five were run twice: at first some controls hit a time limit on the busy host, and one bug used up 12 GB of memory. The script now has a longer time limit and
+limits on memory and file size.
 
 | Bug | Caught by |
 | --- | --- |
@@ -70,40 +72,52 @@ What this says about the ideas:
 | Flush and forget to publish | all nine tests |
 | Publish one flush twice | **nothing** |
 | Keep a failed group half applied | regress only |
-| Return bytes read but not verified | six tests |
+| Return bytes read but not verified | regress, crash, twice, kill, flip |
 | Decode a node from raw bytes | flip only |
 | Let the placement policy sync a disk | **nothing** |
 | Let a read path write | all nine tests |
 
 The tests caught six of eight. The two they missed cost an extra record write and an extra sync; I know of no data they could lose.
-A harmful neighbour of the second, a policy that *writes* to a disk, was caught by five tests. So for these eight bugs the types
+A harmful neighbour of the second, a policy that *writes* to a disk, was caught by eight tests. So for these eight bugs the types
 gave earlier and more certain refusal, not safety that the tests lacked. Two of the six were caught by a single test each, which is
 where a type is worth most. By test (c) of idea 1 the types earned less than I had hoped.
 
 ## Two real disks
 
 The fast image was a file on an NVMe drive, the slow one a file on a 4 TB HDD, both preallocated and not copy-on-write. Other work was
-running on the machine (load 29 to 55 on 32 threads), so differences of a few percent mean nothing. `tests/disks.py` repeats this.
+running on the machine (load 29 to 82 on 32 threads), so differences of a few percent mean nothing. `tests/disks.py` repeats this.
 The writes were larger than any cache: 24 GiB of files through a 4 GiB ring with a sync for every commit. The read test dropped both images
 from the page cache twice a second.
 
 **A fault this found.** A write that ended inside a page made the host read that page from the disk first. In a nearly full pool a settle
 made about 6,300 HDD reads and ran at about 20 MB/s. Whole pages are written now, and almost none of those reads remain.
 
-**Does settling keep up?** Yes at first, and less as the pool ages. Each commit is 32 MiB of files between 2 KB and 900 KB.
+**Do writers still wait for a settle?** Hardly at all while the pool has room. In an aged pool they do, less often than before but without any
+bound. "Old" settles half of the ring inside one commit; "new" settles and sweeps a share after each commit. Each commit is 32 MiB of files between
+2 KB and 900 KB. The first row is one run of each with a 4 GiB ring. The others are one pool with a 1 GiB ring and a 24 GiB slow image: new, then old
+right after it, on 24 December at load 40 to 82.
 
-| Work | Before the fix | Now |
-| --- | --- | --- |
-| 25.8 GB of new files, 4 GiB ring | 53 MB/s, longest commit 33 s | 65 MB/s, 24 s |
-| 18.3 GB of new files, 1 GiB ring | 60 MB/s, 8 s | 57 to 69 MB/s, 8 s |
-| Then replace 12.9 GB at random, first round | 16 MB/s, 34 s | 28 MB/s, 10 s |
-| Second round | not measured | 21 MB/s, 12 s |
-| Third round | not measured | 15 MB/s, 79 s |
+| Work | MB/s, old / new | Median commit | Longest commit | Commits over 10 s |
+| --- | --- | --- | --- | --- |
+| 25.8 GB of new files, 4 GiB ring | 60 / 70 | 0.18 / 0.22 s | 36 / 5 s | not counted |
+| 18.3 GB of new files | 36 / 56 | 0.24 / 0.25 s | 41 / 2.4 s | 9 / 0 of 540 |
+| Then replace 12.9 GB at random, round 1 | 13 / 18 | 1.65 / 1.61 s | 63 / 9 s | 13 / 0 of 381 |
+| Round 2 | 8 / 7 | 2.8 / 4.5 s | 35 / 24 s | 35 / 13 of 381 |
+| Round 3 | 5 / 5 | 3.4 / 5.0 s | 183 / **268 s** | 35 / 11 of 381 |
 
-The HDD itself took 102 to 180 MB/s from a plain program. While a settle ran, it wrote a median of 100 MB/s into an empty pool and 74, 53 and
-48 MB/s in the three rounds: free space gets scattered, and one settle of 500 MB grows from about 1,100 writes to 5,200. The settled
-commit never fell much more than half a ring behind, but only because **writers wait while a settle runs**. The "Before" column and the first
-"Now" row are single runs. In that row the input files were probably read again from the same HDD, so it may be too low.
+The night before, at load 53 to 69, the old build ran the same work at 58, 26, 16 and 8 MB/s with longest commits of 15, 11, 28 and 81 s. The new one ran
+at 52, 18 and 8 MB/s with 2, 12 and 32 s, and was stopped in round 3 because the host ran low on space. So:
+
+- With room in the pool the long waits are gone: in three fills with the new build no commit took more than 2.4 s.
+- Throughput is **not** better in an aged pool. In the night runs the new build was slower in both rounds that can be compared, and the
+  first two lines of the table owe something to a busy host during the old run.
+- The typical commit in an aged pool is slower, because every commit now pays a share. More commits take over 5 s than before (149 against 58 in round 2).
+- The longest wait is not bounded. In the 268 s one the HDD was busy all the time and wrote about 1 MB/s, at 1.4 s for each write. In the
+  next, 238 s, it was almost idle. Other programs used the same disks, and the log does not say which of them, or what in vvafs, was to blame.
+- At least one long wait looks like our own. A 32 s commit made about 5,000 scattered reads of 15 KB, which is what a whole sweep looks like. The code does
+  that when a commit finds no room. This is inferred from the disk counters and the source, not traced.
+
+An earlier fault, found on the same disks: writes that ended inside a page made the first version run at 16 MB/s in round 1.
 
 **What happens when the fast image fills?** One group of 6.4 GB, one and a half times the ring, was accepted whole at 97 MB/s. The part
 that did not fit went straight to the HDD.
@@ -136,23 +150,25 @@ about one seek for each block. Reading in disk order would be the repair; it is 
 
 ## Speed against plain files
 
-Median of three runs at load 34 on 32 threads. Both sides end durable, and reads start with the files dropped from the
+Median of three runs at load 43 on 32 threads. Both sides end durable, and reads start with the files dropped from the
 page cache. The plain side is a Python copy loop with 64 KiB blocks. Both images share one drive, so this is the cost of
 the software, not of a slow disk.
 
-| Work | vvafs | Plain files | Ratio |
-| --- | --- | --- | --- |
-| Write 2,000 small files (24 MB), durable every 100, one `fsync` per plain file | 0.53 s | 17.17 s | 0.03 |
-| The same against one `syncfs` per 100 plain files | 0.53 s | 2.17 s | 0.24 |
-| Read them back in random order | 1.08 s | 0.74 s | 1.45 |
-| Write one 256 MiB file | 1.37 s | 0.88 s | 1.56 |
-| Read it back | 0.64 s | 0.18 s | 3.52 |
-| Replace one small file 200 times, durable each time | 4.63 s | 2.95 s | 1.57 |
+| Work | vvafs | Plain files | Ratio | Ratio, first version |
+| --- | --- | --- | --- | --- |
+| Write 2,000 small files (24 MB), durable every 100, one `fsync` per plain file | 1.63 s | 26.28 s | 0.06 | 0.03 |
+| The same against one `syncfs` per 100 plain files | 1.63 s | 5.55 s | 0.29 | 0.24 |
+| Read them back in random order | 1.22 s | 1.49 s | 0.82 | 1.45 |
+| Write one 256 MiB file | 1.58 s | 1.84 s | 0.86 | 1.56 |
+| Read it back | 0.96 s | 0.21 s | 4.62 | 3.52 |
+| Replace one small file 200 times, durable each time | 8.65 s | 5.13 s | 1.69 | 1.57 |
 
+- The first version ran a day earlier at load 34, and most rows are slower now on both sides. The changes in the ratios are mostly the host's, and
+  nothing here shows that vvafs itself got faster or slower.
 - The small-file win comes from group commit: 41 syncs instead of about 2,000. It is not a faster filesystem. At that point
-  the data is only on the SSD image; settling it took another 0.20 s. `syncfs` also flushes other programs' data, so that row flatters vvafs.
-- Large files are slower both ways. The whole write path gives about 195 MB/s and the read path about 420 MB/s, and both include
-  hashing. A write path at 195 MB/s only just matches the 200 MB/s in test (a) of idea 1: enough for one HDD, with nothing to spare.
+  the data is only on the SSD image; settling it took another 0.28 s. `syncfs` also flushes other programs' data, so that row flatters vvafs.
+- Reading a large file is clearly slower. The whole write path gave about 170 MB/s and the read path about 280 MB/s, and both include hashing. On the quieter
+  day they gave 195 and 420. Test (a) of idea 1 asks for 200 MB/s: enough for one HDD, with nothing to spare.
 - Each single durable commit costs two syncs, which is most of the last row.
 
 ## Placement
@@ -181,6 +197,7 @@ HDD is now copied. An LRU cache does the same: at least the 228 MB that it misse
 - One group's tree nodes must fit in the ring; a larger group is refused whole. Nodes are never merged after deletions.
 - The digest does not protect against someone who can read the raw device.
 - `format` and `rescue` were tested by killing the process, not with simulated power cuts.
-- Writers wait while a settle runs: up to 24 s with a 4 GiB ring, and once 79 s in an aged pool.
+- A commit can wait long in an aged pool: 268 s was the worst seen. Nothing in the design bounds it.
+- In a nearly full pool a commit can find no room. It then finishes the settle and a whole sweep in one go.
 - The slow device fragments as files are replaced, and nothing tidies it.
 - The largest pool tested held 86 GB of files. No raw device was used.

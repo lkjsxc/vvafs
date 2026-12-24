@@ -58,8 +58,8 @@ and are refused here.
 **What would prove it wrong.** (a) Settling writes so much that the HDD falls behind; then the promise is empty because the
 settled commit is always old. (b) A crash point exists where neither device opens to an acceptable commit.
 
-**What happened.** (a) On a real HDD settling keeps up because writers wait for it, up to 24 s at a time in a fresh pool and once 79 s in an
-aged one. (b) None was found among the simulated crashes.
+**What happened.** (a) Partly. On a real HDD the settled commit keeps up because writers pay for it. Spread over all commits this costs
+at most a few seconds each while there is room, but in an aged pool the typical commit gets slower and single waits have no bound ([results](results.md)). (b) None was found among the simulated crashes.
 
 ## Layout and policy
 

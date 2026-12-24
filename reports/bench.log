@@ -1,25 +1,25 @@
-3 runs, median seconds; load 34 on 32 threads; host filesystem btrfs
-write 2000 small files (24 MB), durable every 100: vvafs 0.53, plain 17.17, ratio 0.03
-  the same against one syncfs per group (syncs the whole host filesystem): vvafs 0.53, plain 2.17, ratio 0.24
-read them back in random order, cold: vvafs 1.08, plain 0.74, ratio 1.45
-  settle to the slow image afterwards: vvafs 0.20
-write one 256 MiB file, durable: vvafs 1.37, plain 0.88, ratio 1.56
-read it back, cold: vvafs 0.64, plain 0.18, ratio 3.52
-replace one small file 200 times, durable each time: vvafs 4.63, plain 2.95, ratio 1.57
-check everything: vvafs 0.72
+3 runs, median seconds; load 43 on 32 threads; host filesystem btrfs
+write 2000 small files (24 MB), durable every 100: vvafs 1.63, plain 26.28, ratio 0.06
+  the same against one syncfs per group (syncs the whole host filesystem): vvafs 1.63, plain 5.55, ratio 0.29
+read them back in random order, cold: vvafs 1.22, plain 1.49, ratio 0.82
+  settle to the slow image afterwards: vvafs 0.28
+write one 256 MiB file, durable: vvafs 1.58, plain 1.84, ratio 0.86
+read it back, cold: vvafs 0.96, plain 0.21, ratio 4.62
+replace one small file 200 times, durable each time: vvafs 8.65, plain 5.13, ratio 1.69
+check everything: vvafs 0.78
 small write:
-  epoch 22 settled 2 unsettled 27574272 ring 266203136 slow-used 8192 slow-room 2147344384
-  fast-hits 2 slow-hits 0 stale 0 admitted 0 renewed 0 commits 20 settles 0 sweeps 0
-  fast reads 4 131275 writes 1510 24583601 syncs 41 seeks 1513
+  epoch 22 settled 2 unsettled 27574272 ring 239583232 slow-used 8192 slow-room 2147344384
+  fast-hits 2 slow-hits 0 stale 0 admitted 0 renewed 0 commits 20 settles 0 steps 0 sweeps 0 pauses 0
+  fast reads 4 131275 writes 1510 27746304 syncs 41 seeks 65
   slow reads 1 131072 writes 0 0 syncs 0 seeks 1
 small read:
-  epoch 22 settled 2 unsettled 27574272 ring 266203136 slow-used 8192 slow-room 2147344384
-  fast-hits 1391 slow-hits 0 stale 0 admitted 0 renewed 0 commits 0 settles 0 sweeps 0
-  fast reads 1393 24164202 writes 0 0 syncs 0 seeks 1392
+  epoch 22 settled 2 unsettled 27574272 ring 239583232 slow-used 8192 slow-room 2147344384
+  fast-hits 1391 slow-hits 0 stale 0 admitted 0 renewed 0 commits 0 settles 0 steps 0 sweeps 0 pauses 0
+  fast reads 1394 24187690 writes 0 0 syncs 0 seeks 1392
   slow reads 1 131072 writes 0 0 syncs 0 seeks 1
 big write:
-  epoch 24 settled 23 unsettled 385024 ring 266203136 slow-used 295284736 slow-room 1852067840
-  fast-hits 4 slow-hits 0 stale 0 admitted 0 renewed 0 commits 1 settles 0 sweeps 0
-  fast reads 6 157957 writes 50 372709 syncs 3 seeks 55
+  epoch 24 settled 23 unsettled 385024 ring 239583232 slow-used 295284736 slow-room 1852067840
+  fast-hits 4 slow-hits 0 stale 0 admitted 0 renewed 0 commits 1 settles 0 steps 0 sweeps 0 pauses 0
+  fast reads 7 183061 writes 50 401408 syncs 3 seeks 10
   slow reads 1 131072 writes 4096 268435456 syncs 1 seeks 2
 bench: complete
